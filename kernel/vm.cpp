@@ -266,18 +266,6 @@ bool is_free(uint64_t addr, uint64_t len) {
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
 }
 
-bool claim_if_free(uint64_t addr, uint64_t len) {
-  if ((addr & (kPage - 1)) || len > UINT64_MAX - (kPage - 1)) return false;
-  uint64_t rlen = round_up(len);
-  if (!range_in_guest(addr, rlen)) return false;
-  Guard g;
-  uint64_t p = (addr - kGuestLo) / kPage, n = rlen / kPage;
-  if (n == 0) return true;
-  if (first_used_in_range(p, n) != UINT64_MAX) return false;
-  set_range(p, n, true);
-  return true;
-}
-
 uint64_t mapped_bytes() {
   constexpr uint64_t kNestingPages = (kNestingEnd - kNestingStart) / kPage;
   uint64_t used = g_used_pages.load(std::memory_order_relaxed);
@@ -414,7 +402,6 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
       if (align >= g_guest_hi) return 3;  // KERN_NO_SPACE
     }
   }
-  bool claimed = false;
   if (flags & 1) {  // VM_FLAGS_ANYWHERE
     bool heap = is_heap_tag(flags >> 24);
     uint64_t lo = heap ? kHeapRangeLo : kGuestLo, hi = heap ? kHeapRangeHi : kDefaultRangeEnd;
@@ -425,24 +412,22 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
       addr = 0;
     }
     if (!addr) return 3;  // KERN_NO_SPACE
-    claimed = true;
   } else if (addr < kGuestLo || (addr & (kPage - 1)) || (addr & mask)) {
     return 1;  // KERN_INVALID_ADDRESS
   } else if (!range_in_guest(addr, len)) {
     return 3;  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
-  } else if (!(flags & 0x4000)) {
-    if (!claim_if_free(addr, len)) return 3;
-    claimed = true;
+  } else if (!(flags & 0x4000) && !is_free(addr, len)) {
+    return 3;
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
   int lflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
   if (len >= (256ull << 20)) lflags |= MAP_NORESERVE;
   if (mmap(reinterpret_cast<void*>(addr), len, prot, lflags, -1, 0) == MAP_FAILED) {
-    if (claimed) mark(addr, len, false);
+    if (flags & 1) mark(addr, len, false);
     return 3;
   }
-  if (!claimed) mark(addr, len, true);
+  mark(addr, len, true);
   memobj::bump_maps_gen(addr, addr + len);
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,

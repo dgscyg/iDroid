@@ -87,9 +87,6 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
-// Atomically checks that page-aligned [addr, addr+round_up(len)) is free in the guest
-// range and marks it used under the allocator lock; false if invalid or any page is used.
-bool claim_if_free(uint64_t addr, uint64_t len);
 // Guest virtual bytes currently mapped (excluding the unused PROT_NONE reservation).
 uint64_t mapped_bytes();
 

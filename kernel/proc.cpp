@@ -170,7 +170,6 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
-  bool injected;                  // DYLD_INSERT_LIBRARIES active (csops clears RESTRICT/REQUIRE_LV)
   bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
   bool tweak_injected;            // managed opt-in injector applied by ikernel
   uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
@@ -464,7 +463,7 @@ Proc* by_pid(int32_t pid) {
 // posix_spawn's persona attributes (_posix_spawn_persona_info: id, flags, uid, gid): the
 // process enters the persona, with the ids the flags name (POSIX_SPAWN_PERSONA_UID/GID).
 void adopt_persona(Proc& p, const uint32_t* info) {
-  if (info[0] && info[0] != kNoPersona) __atomic_store_n(&p.persona, info[0], __ATOMIC_RELAXED);
+  p.persona = info[0];
   if (info[1] & 0x10000) p.cred.ruid = p.cred.euid = p.cred.svuid = info[2];
   if (info[1] & 0x20000) p.cred.rgid = p.cred.egid = p.cred.svgid = info[3];
 }
@@ -491,19 +490,11 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-static std::vector<InjectRule>& inject_rules_storage() {
-  static auto* rules = new std::vector<InjectRule>();
-  return *rules;
-}
-static bool g_inject_loaded = false;
-
-// The strings added to a program's environment, into `out` (room for `cap`): the --system-env
+// The strings added to a program's environment, into `out` (room for 18): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
-// a changed environment), the panel's, which every program gets, and any matching dylibs
-// from /usr/libexec/idroid-inject.conf (or built-in widget/motion adapters). Returns how many.
-int guest_env(const char* gpath, const char** out, int cap, std::string& dyld_env) {
+// a changed environment), and the panel's, which every program gets. Returns how many.
+int guest_env(const char* gpath, const char** out) {
   int n = 0;
-  std::string dyld_libs;
   const bool traced = only_matches(gpath);
   for (int i = 0; i < g_nguest_env; ++i) {
     if (!g_guest_env_all[i] && !traced) continue;
@@ -514,46 +505,42 @@ int guest_env(const char* gpath, const char** out, int cap, std::string& dyld_en
     bool replaced = false;
     for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
       replaced = (g_guest_env_all[j] || traced) && strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
-    if (!replaced) {
-      if (strncmp(g_guest_env[i], "DYLD_INSERT_LIBRARIES=", 22) == 0)
-        dyld_libs = merge_dyld_insert(dyld_libs, g_guest_env[i] + 22);
-      else if (n < cap)
-        out[n++] = g_guest_env[i];
-    }
+    if (!replaced) out[n++] = g_guest_env[i];
   }
-  if (g_panel_env && n < cap) out[n++] = g_panel_env;
-  if (bluetooth::socket_path && bluetooth::daemon(gpath) && n < cap)
+  if (g_panel_env) out[n++] = g_panel_env;
+  if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
     out[n++] = bluetooth::kTransport;
-  const std::string conf_libs = match_guest_inject_dylibs(gpath);
-  if (!conf_libs.empty()) dyld_libs = merge_dyld_insert(dyld_libs, conf_libs);
+    return n;
+  }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
-  if (dyld_libs.empty() && identity::phone() &&
+  if (identity::phone() &&
       std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget")) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
     if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      dyld_libs = "/usr/libexec/idroid-map-snapshot.dylib";
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
   }
   // Leave explicit developer overrides alone, including those used for tracing.
-  if (dyld_libs.empty() && identity::phone() && panel::motion_client(gpath)) {
+  if (identity::phone() && panel::motion_client(gpath)) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
     if (path::resolve("/usr/libexec/idroid-sensors.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      dyld_libs = "/usr/libexec/idroid-sensors.dylib";
-  }
-  if (!dyld_libs.empty() && n < cap) {
-    dyld_env = "DYLD_INSERT_LIBRARIES=" + dyld_libs;
-    out[n++] = dyld_env.c_str();
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib";
   }
   return n;
 }
 
-// Copies a NULL-terminated guest string array into the host heap.
-char** copy_strings(uint64_t arr) {
+// `extra`: strings appended to the copy (--guest-env, for every program's environment).
+char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra = 0) {
   const uint64_t* v = reinterpret_cast<const uint64_t*>(arr);
   size_t n = 0;
   while (v && v[n]) ++n;
-  char** r = static_cast<char**>(calloc(n + 1, sizeof(char*)));
+  char** r = static_cast<char**>(calloc(n + nextra + 1, sizeof(char*)));
   for (size_t i = 0; i < n; ++i) r[i] = strdup(reinterpret_cast<const char*>(v[i]));
+  for (int i = 0; i < nextra; ++i) r[n + i] = strdup(extra[i]);
   return r;
 }
 
@@ -588,7 +575,6 @@ const char* const kSlotNames[8] = {"personas", "audit", "loopback"};
 }
 
 void* shared_slot(const char* name, size_t size) {
-  if (!g) return nullptr;
   for (int i = 0; i < 8; ++i)
     if (kSlotNames[i] && strcmp(kSlotNames[i], name) == 0) {
       // Made by the first process (before any fork), so every process has the same pointer.
@@ -842,15 +828,6 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
-static bool is_ls_exempt_daemon(const char* p) {
-  if (!p) return false;
-  const char* b = strrchr(p, '/');
-  const char* name = b ? b + 1 : p;
-  return strcmp(name, "fileproviderd") == 0 || strcmp(name, "bird") == 0 ||
-         strcmp(name, "pkd") == 0 || strcmp(name, "lsd") == 0 ||
-         strcmp(name, "installcoordinationd") == 0;
-}
-
 void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_cap) {
   ExecImage img = {};
   img.host_pid = getpid();
@@ -884,9 +861,19 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
 namespace {
 constexpr size_t kShebangRead = 512;
 
-// Parses the first line of a script, split on spaces and tabs. A '#' or newline ends
-// the line; without either within the bounded read it is not a shell image.
-bool parse_shebang(const char* buf, ssize_t n, std::vector<std::string>* words) {
+// XNU shell image activation: read the first line of the script at guest_path
+// and split it on spaces and tabs. A '#' or newline ends the line; without
+// either within the bounded read it is not a shell image. The first word is
+// the interpreter and the rest are its arguments. XNU permits one such
+// interpreter activation, not recursive ones.
+bool read_shebang(const char* guest_path, std::vector<std::string>* words) {
+  char host[path::kMax];
+  if (path::resolve(guest_path, true, host)) return false;
+  int fd = open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[kShebangRead];
+  ssize_t n = pread(fd, buf, sizeof buf, 0);
+  close(fd);
   if (n < 3 || buf[0] != '#' || buf[1] != '!') return false;
 
   ssize_t line_end = 2;
@@ -903,114 +890,7 @@ bool parse_shebang(const char* buf, ssize_t n, std::vector<std::string>* words) 
   }
   return !words->empty();
 }
-
-// XNU shell image activation: read the first line of the script at guest_path
-// and split it on spaces and tabs. The first word is the interpreter and the rest
-// are its arguments. XNU permits one such interpreter activation, not recursive ones.
-bool read_shebang(const char* guest_path, std::vector<std::string>* words,
-                  const char* base = nullptr) {
-  char host[path::kMax];
-  if (path::resolve(guest_path, true, host, nullptr, base)) return false;
-  int fd = open(host, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  char buf[kShebangRead];
-  ssize_t n = pread(fd, buf, sizeof buf, 0);
-  close(fd);
-  return parse_shebang(buf, n, words);
-}
 }  // namespace
-
-// Checks an exec target and the one #! interpreter it may name can be executed, before
-// the old image is replaced. Returns 0 or the errno execve would fail with. XNU allows a
-// single shebang layer: an interpreter that is itself a script fails with ENOEXEC. Runs in
-// a private file table so closing the inspected files cannot release the caller's record
-// locks; non-blocking open plus fstat refuse FIFOs before reading them.
-static int validate_exec_image_impl(const char* path_in, const char* base) {
-  char path_buf[path::kMax];
-  snprintf(path_buf, sizeof path_buf, "%s", path_in);
-  for (int depth = 0; depth < 2; ++depth) {
-    char host_path[path::kMax];
-    int e = path::resolve(path_buf, true, host_path, nullptr, base);
-    if (e) return e;
-    if (access(host_path, X_OK) != 0) return d::err(errno);
-    int sfd = open(host_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (sfd < 0) {
-      if (errno == EMFILE || errno == ENFILE) return 0;
-      return d::err(errno);
-    }
-    struct stat st;
-    if (fstat(sfd, &st) != 0) {
-      int error = d::err(errno);
-      close(sfd);
-      return error;
-    }
-    if (!S_ISREG(st.st_mode)) {
-      close(sfd);
-      return d::EACCES_;
-    }
-    char hdr[kShebangRead];
-    ssize_t n = pread(sfd, hdr, sizeof hdr, 0);
-    int read_error = n < 0 ? d::err(errno) : 0;
-    close(sfd);
-    if (n < 0) return read_error;
-    std::vector<std::string> words;
-    if (!parse_shebang(hdr, n, &words)) return 0;
-    if (depth == 1) return d::err(ENOEXEC);
-    std::string interpreter = words[0];
-    char resolved_host[path::kMax];
-    int resolve_error = path::resolve(interpreter.c_str(), true, resolved_host, nullptr, base);
-    int exec_error = resolve_error == 0 && access(resolved_host, X_OK) != 0 ? errno : 0;
-    if ((resolve_error != 0 || exec_error != 0) && g_sileo_enabled) {
-      const char* fallback = nullptr;
-      if (interpreter == "/bin/sh") fallback = "/var/jb/bin/sh";
-      else if (interpreter == "/bin/bash") fallback = "/var/jb/bin/bash";
-      else if (interpreter == "/usr/bin/env") fallback = "/var/jb/usr/bin/env";
-      if (fallback) {
-        char fallback_host[path::kMax];
-        if (path::resolve(fallback, true, fallback_host, nullptr, base) == 0 &&
-            access(fallback_host, X_OK) == 0) {
-          interpreter = fallback;
-          resolve_error = 0;
-          exec_error = 0;
-        }
-      }
-    }
-    if (resolve_error != 0) return resolve_error;
-    if (exec_error != 0) return d::err(exec_error);
-    snprintf(path_buf, sizeof path_buf, "%s", interpreter.c_str());
-  }
-  return 0;
-}
-
-static int validate_exec_image(const char* path_in, const char* base = nullptr) {
-  struct Request {
-    const char* path;
-    const char* base;
-    int error;
-  } request{path_in, base, 0};
-  auto run = [](void* arg) -> int {
-    auto& r = *static_cast<Request*>(arg);
-    close(0);  // private table: free one slot without touching the caller's stdin
-    r.error = validate_exec_image_impl(r.path, r.base);
-    return 0;
-  };
-  constexpr size_t kStack = 128 * 1024;
-  void* stack = mmap(nullptr, kStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (stack == MAP_FAILED) return d::err(errno);
-  int pid = clone(run, static_cast<char*>(stack) + kStack, CLONE_VM | CLONE_VFORK, &request);
-  int error = errno;
-  if (pid < 0) {
-    munmap(stack, kStack);
-    return d::err(error);
-  }
-  int status = 0, result;
-  do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
-  int wait_error = result < 0 ? errno : 0;
-  munmap(stack, kStack);
-  shm::clear_tid_cache();
-  if (result < 0) return d::err(wait_error);
-  return request.error;
-}
 
 static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   // Single publication point: make standalone dyld's __all_image_info (and NOTE_EXEC for
@@ -1240,17 +1120,6 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     }
   }
   {
-    bool has_inject = false;
-    for (int i = 0; i < nenv; ++i) {
-      if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0 && envp[i][22] != '\0') {
-        has_inject = true;
-        break;
-      }
-    }
-    shm::Hold h(g->lock);
-    self().injected = has_inject;
-  }
-  {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(resolved, '/');
     prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
@@ -1307,19 +1176,14 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   // names a profile, or when it is an app (those run in containers; see may_fork). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and
   // such a process does not count as sandboxed (LaunchServices lets it map its database).
-  if (is_ls_exempt_daemon(resolved)) {
-    shm::Hold h(g->lock);
-    self().sandboxed = false;
-  } else {
-    static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
-                                               "com.apple.private.sandbox.profile", "seatbelt-profiles"};
-    bool profile = strstr(resolved, kAppsDir) != nullptr;
-    char value[128];
-    for (const char* key : kProfileKeys)
-      if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
-    if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
-    if (profile) set_sandboxed();
-  }
+  static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
+                                             "com.apple.private.sandbox.profile", "seatbelt-profiles"};
+  bool profile = strstr(resolved, kAppsDir) != nullptr;
+  char value[128];
+  for (const char* key : kProfileKeys)
+    if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
+  if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
+  if (profile) set_sandboxed();
   sandbox::on_exec(resolved);
   probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
@@ -1612,7 +1476,6 @@ bool is_protected_daemon(const char* path) {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
       "/usr/libexec/cameracaptured",
-      "/usr/libexec/redwood_anisetted",
   };
   const std::string_view p(path);
   for (std::string_view prot : kProtectedPaths)
@@ -1633,12 +1496,7 @@ bool is_protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "cameracaptured",      "redwood_anisetted", "apsd",
-      "akd",                  "cloudd",              "SecureBackupDaemon", "com.apple.sbd",
-      "fileproviderd",        "bird",                "appstored",            "installd",
-      "cloudphotod",          "ckdiscretionaryd",    "ProtectedCloudKeySyncing", "accountsd",
-      "appleaccountd",        "cdpd",                "iCloudDriveFileProvider",
-      "com.apple.CloudDocs.iCloudDriveFileProvider",
+      "idroid-dns",           "cameracaptured",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -1902,7 +1760,7 @@ int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t
 
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
                        char* host_out, char* canonical_out,
-                       std::vector<uint8_t>* actions_out, char* base_out) {
+                       std::vector<uint8_t>* actions_out) {
   if (!gpath) return d::EFAULT_;
   std::vector<uint8_t> local_actions;
   std::vector<uint8_t>& actions = actions_out ? *actions_out : local_actions;
@@ -1939,10 +1797,6 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
     if (!S_ISDIR(st.st_mode)) return d::ENOTDIR_;
     memcpy(chdir_cwd, next_cwd, strlen(next_cwd) + 1);
     base = chdir_cwd;
-  }
-  if (base_out) {
-    const char* cwd = base ? base : path::cwd();
-    snprintf(base_out, path::kMax, "%s", (cwd && cwd[0]) ? cwd : "/");
   }
   return path::resolve(gpath, true, host_out, canonical_out, base);
 }
@@ -2242,7 +2096,7 @@ int await_suspended_image(Proc& child, pid_t host, std::chrono::nanoseconds time
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   char gpath[1024];
   if (int e = copy_in_spawn_path(a[1], gpath)) return trap::Sys::fail(e);
-  char hpath[path::kMax], canonical[path::kMax], effective_cwd[path::kMax] = {};
+  char hpath[path::kMax], canonical[path::kMax];
   uint64_t desc[12] = {};
   uint64_t attr = 0, fa_size = 0, fa = 0, pa = 0;
   short flags = 0;
@@ -2280,8 +2134,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       // that failure.
       bool jb_spawn = false;
       if (g_sileo_enabled) {
-        const int spawn_err =
-            resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions, effective_cwd);
+        const int spawn_err = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions);
         if (spawn_err == 0) {
           resolved = true;
           jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
@@ -2298,12 +2151,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (!resolved) {
-    if (int e = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions, effective_cwd))
+    if (int e = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions))
       return trap::Sys::fail(e);
   }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
-  if (int e = validate_exec_image(canonical, effective_cwd[0] ? effective_cwd : nullptr))
-    return trap::Sys::fail(e);
 
   uint32_t persona[4] = {};
   bool have_persona = false;
@@ -2398,11 +2249,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   char** argv = copy_strings(a[3]);
   const char* spawn_path = canonical;
-  const char* added[32];
-  std::string dyld_env;
-  const int nadded = guest_env(spawn_path, added, 32, dyld_env);
-  bool will_inject = false;
-  char** envp = build_merged_env(reinterpret_cast<const char* const*>(a[4]), added, nadded, &will_inject);
+  const char* added[18];
+  const int nadded = guest_env(spawn_path, added);
+  char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
     // Fallback when launchd/runningboardd passes the app's Data container via
     // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
@@ -2430,17 +2279,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pid = self().pid;
     slot = self().task;
     pslot = g_self;
-    {
+    if (have_persona) {
       shm::Hold h(g->lock);
-      if (have_persona) adopt_persona(self(), persona);
-      if (is_ls_exempt_daemon(gpath)) self().sandboxed = false;
-      else if (spawn_sandbox) self().sandboxed = true;
-      self().injected = will_inject;
-      if (spawn_container[0]) {
-        shm::Hold ch(self().container_lock);
-        snprintf(self().container, sizeof self().container, "%s", spawn_container);
-        self().has_container.store(true, std::memory_order_release);
-      }
+      adopt_persona(self(), persona);
+    }
+    if (spawn_sandbox) self().sandboxed = true;
+    if (spawn_container[0]) {
+      shm::Hold h(g->lock);
+      shm::Hold ch(self().container_lock);
+      snprintf(self().container, sizeof self().container, "%s", spawn_container);
+      self().has_container.store(true, std::memory_order_release);
     }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
@@ -2469,8 +2317,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.start_abstime = commpage::absolute_time();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
-    p.sandboxed = !is_ls_exempt_daemon(gpath) && (self().sandboxed || spawn_sandbox);
-    p.injected = will_inject;
+    p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) {
       snprintf(p.container, sizeof p.container, "%s", spawn_container);
     } else {
@@ -2508,10 +2355,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
       else if (type == 2) {                                             // PSPA_AU_SESSION
         uint64_t asid = 0;
-        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid) {
-          shm::Hold h(g->lock);
+        shm::Hold h(g->lock);
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid)
           g->procs[pslot].asid = static_cast<int32_t>(asid);
-        }
       } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
@@ -2731,7 +2577,6 @@ trap::Sys fork() {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
-    p.injected = self().injected;
     p.sandbox_bypass = self().sandbox_bypass;
     {
       shm::Hold ch(self().container_lock);
@@ -2811,18 +2656,11 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   snprintf(invoked, sizeof invoked, "%s", gpath);
   if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
-  if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
-  const char* added[32];
-  std::string dyld_env;
-  const int nadded = guest_env(canonical, added, 32, dyld_env);
-  bool will_inject = false;
-  char** envp = build_merged_env(reinterpret_cast<const char* const*>(a[2]), added, nadded, &will_inject);
-  {
-    shm::Hold h(g->lock);
-    self().injected = will_inject;
-  }
+  const char* added[18];
+  const int nadded = guest_env(canonical, added);
+  char** envp = copy_strings(a[2], added, nadded);
   prepare_exec_replace();
   exec_image_impl(canonical, invoked, argv, envp, true);
 }
@@ -2830,18 +2668,13 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
 void exec_replace(const char* gpath_in, const char* const* argv) {
   char hpath[path::kMax], canonical[path::kMax];
   if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
-  const char* added[32];
-  std::string dyld_env;
-  const int nadded = guest_env(canonical, added, 32, dyld_env);
-  const char* base_env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", nullptr};
-  bool will_inject = false;
-  char** envp = build_merged_env(base_env, added, nadded, &will_inject);
-  {
-    shm::Hold h(g->lock);
-    self().injected = will_inject;
-  }
+  const char* env[20];
+  int n = 0;
+  env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+  n += guest_env(canonical, env + n);
+  env[n] = nullptr;
   prepare_exec_replace();
-  exec_image_impl(canonical, gpath_in, argv, envp, true);
+  exec_image_impl(canonical, gpath_in, argv, env, true);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
@@ -2887,52 +2720,10 @@ int assume_identity(uint32_t uid, uint32_t gid) {
   return 0;
 }
 
-void load_inject_conf() {
-  g_inject_loaded = true;
-  auto& rules = inject_rules_storage();
-  rules.clear();
-  char hp[path::kMax];
-  if (path::resolve("/usr/libexec/idroid-inject.conf", true, hp) != 0) return;
-  FILE* f = fopen(hp, "rb");
-  if (!f) return;
-  std::string content;
-  char buf[4096];
-  while (size_t got = fread(buf, 1, sizeof buf, f)) {
-    content.append(buf, got);
-    if (content.size() >= 256 * 1024) break;
-  }
-  fclose(f);
-  rules = parse_inject_conf(content);
-}
-
-std::string match_guest_inject_dylibs(const char* gpath) {
-  if (!gpath || !gpath[0]) return {};
-  if (!g_inject_loaded) load_inject_conf();
-  const auto& rules = inject_rules_storage();
-  if (rules.empty()) return {};
-  return match_inject_dylibs(rules, gpath, [](const char* dylib) {
-    char hp[path::kMax];
-    return path::resolve(dylib, true, hp) == 0 && access(hp, R_OK) == 0;
-  });
-}
-
-bool injected(int32_t pid) {
-  shm::Hold h(g->lock);
-  Proc* p = by_pid(pid ? pid : self().pid);
-  return p && p->injected;
-}
-
 // The Sandbox policy. Profiles are not evaluated here, so nothing is ever denied; what is
 // kept is whether a process has had one applied, which programs ask about themselves
 // (sandbox_check with no operation) and some insist on.
-void set_sandboxed() {
-  const char* p = g_exe_path[0] ? g_exe_path : self().path;
-  if (is_ls_exempt_daemon(p)) {
-    self().sandboxed = false;
-    return;
-  }
-  self().sandboxed = true;
-}
+void set_sandboxed() { self().sandboxed = true; }
 
 bool sandboxed(int32_t pid) {
   shm::Hold h(g->lock);
@@ -3031,14 +2822,8 @@ uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return kNoPersona;
-  if (p->persona == kNoPersona)
-    return identity::watch() ? kSystemPersona : kDefaultPersona;
+  if (p->persona == kNoPersona && identity::watch()) return kSystemPersona;
   return p->persona;
-}
-uint32_t raw_persona() { return g ? __atomic_load_n(&self().persona, __ATOMIC_RELAXED) : kNoPersona; }
-uint32_t self_persona() {
-  uint32_t v = raw_persona();
-  return v == kNoPersona ? (identity::watch() ? kSystemPersona : kDefaultPersona) : v;
 }
 
 int32_t asid() {
