@@ -788,11 +788,8 @@ constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20,
                    kFsoptAttrCmnExtended = kFsoptCmnExtended, kFsoptUtimesNull = 0x400,
                    kFsoptNoFollowAny = 0x800, kFsoptResolveBeneath = 0x1000;
 // Darwin bsd/sys/attr.h: ATTR_CMNEXT_* share the fork bitmap.
-constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtLinkId = 0x10, kCmnExtNoFirmlinkPath = 0x20,
+constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtNoFirmlinkPath = 0x20,
                    kCmnExtRealDev = 0x40, kCmnExtRealFsid = 0x80;
-constexpr uint32_t kCmnExtKnown = kCmnExtRelPath | kCmnExtLinkId | kCmnExtNoFirmlinkPath |
-                                  kCmnExtRealDev | kCmnExtRealFsid;
-constexpr uint32_t kCmnExtValidMask = 0x1FFC, kForkValidMask = 0x3;
 
 // The caller holds the inode stripe. Older Data trees may already have
 // UF_TRACKED set without an ID. Allocate once, even on the first lookup.
@@ -811,9 +808,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4], fork = al[5];
-  const bool use_fork = (options & kFsoptCmnExtended) != 0;
-  if ((!use_fork && (fork & kCmnExtValidMask)) || (use_fork && (fork & kForkValidMask)))
-    return Sys::fail(d::EINVAL_);
+  const uint32_t ext = fork & (kCmnExtRelPath | kCmnExtNoFirmlinkPath | kCmnExtRealDev | kCmnExtRealFsid);
+  if (ext && !(options & kFsoptCmnExtended)) return Sys::fail(d::EINVAL_);
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
@@ -2644,8 +2640,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
-      // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
-      if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -2655,10 +2649,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_NOFOLLOW_ANY 0x10, as FSOPT_NOFOLLOW_ANY answers above: the resolver stops at
       // the first link in the middle of either path.
       const bool no_links = (fl & 0x10) != 0;
-      // A flag renameatx_np does not have is EINVAL before either path is looked at:
-      // RENAME_SECLUDE 0x1, RENAME_SWAP 0x2, RENAME_EXCL 0x4, RENAME_NOFOLLOW_ANY 0x10 and
-      // RENAME_RESOLVE_BENEATH 0x20 are all there are (0x8 is reserved, and refused).
-      if (fl & ~0x37u) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
           (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
@@ -2718,7 +2708,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_chmod: case B_fchmodat: {
       bool isat = n == B_fchmodat;
-      if (isat && (static_cast<uint32_t>(a[3]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       int r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]));
@@ -2733,7 +2722,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_chown: case B_lchown: case B_fchown: case B_fchownat: {
       // (path|fd, uid, gid) / fchownat(dirfd, path, uid, gid, flag); -1 keeps a value
       struct stat st;
-      if (n == B_fchownat && (static_cast<uint32_t>(a[4]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       bool follow = n != B_lchown && !(n == B_fchownat && (a[4] & 0x20 /*AT_SYMLINK_NOFOLLOW*/));
       int fd = n == B_fchown ? static_cast<int>(a[0]) : -1;
       if (fd < 0) {
@@ -2845,14 +2833,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
-    // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
-    case B_fsync: case B_fsync_nocancel: {
-      struct stat st;
-      if (fstat(static_cast<int>(a[0]), &st)) *out = Sys::fail(d::EBADF_);
-      else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0])))) *out = Sys::fail(d::EINVAL_);
-      else *out = Sys::ok();
+    case B_fsync: case B_fsync_nocancel:
+      *out = fcntl(static_cast<int>(a[0]), F_GETFD) < 0 ? Sys::fail(d::EBADF_) : Sys::ok();
       return true;
-    }
     case B_sync: *out = Sys::ok(); return true;
     case B_chdir:
       if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
@@ -3001,20 +2984,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_flock: {
-      // XNU reads the operation a bit at a time where Linux wants exactly one of them:
-      // LOCK_UN wins over the locks, LOCK_EX over LOCK_SH, other bits are ignored, and an
-      // operation that names none of the three is EBADF. Only a file can be locked: a pipe
-      // or a socket is ENOTSUP. (A named pipe is left to the host, which locks it: open's
-      // O_SHLOCK and O_EXLOCK take the same lock of one here.) The bits themselves are the
-      // same on both.
-      const int fd = static_cast<int>(a[0]), op = static_cast<int>(a[1]);
-      const int lock = (op & LOCK_UN) ? LOCK_UN : (op & LOCK_EX) ? LOCK_EX : (op & LOCK_SH) ? LOCK_SH : 0;
-      struct stat st;
-      if (fstat(fd, &st)) { *out = Sys::fail(d::EBADF_); return true; }
-      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(fd))) { *out = Sys::fail(d::ENOTSUP_); return true; }
-      if (!lock) { *out = Sys::fail(d::EBADF_); return true; }
-      threads::BlockingGuard bg(lock != LOCK_UN && !(op & LOCK_NB));
-      *out = host(flock(fd, lock | (op & LOCK_NB)));
+      const int op = static_cast<int>(a[1]);
+      threads::BlockingGuard bg(!(op & LOCK_NB));
+      *out = host(flock(static_cast<int>(a[0]), op));
       return true;
     }
     case B_getdtablesize: *out = Sys::ok(1000); return true;
@@ -3195,18 +3167,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = fd_guest_path(dfd, dir_guest))) { *out = Sys::fail(e); return true; }
       if (a[4] & 0x40) {  // FSOPT_LIST_SNAPSHOT (fs_snapshot_list): volumes here have none
         *out = Sys::ok(0);
-        return true;
-      }
-      // XNU accepts bulk listings only with the required attributes and no volume
-      // group; check the whole attrlist before reading entries, whose offset moves.
-      uint32_t al[6];
-      if (!copy_in(al, a[1], sizeof al)) {
-        *out = Sys::fail(d::EFAULT_);
-        return true;
-      }
-      constexpr uint32_t kRequired = 0x1u /*ATTR_CMN_NAME*/ | 0x80000000u /*RETURNED_ATTRS*/;
-      if (al[2] || (al[1] & kRequired) != kRequired || (al[5] & kForkValidMask)) {
-        *out = Sys::fail(d::EINVAL_);
         return true;
       }
       char dir_host[path::kMax];
