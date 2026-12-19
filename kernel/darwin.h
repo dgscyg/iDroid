@@ -19,6 +19,7 @@ enum : int {
   ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ENOLCK_ = 77,
   ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, ENOATTR_ = 93, EOPNOTSUPP_ = 102,
   EOWNERDEAD_ = 105,
+  ENOTCAPABLE_ = 107,
 };
 
 // Linux errno -> Darwin errno.
@@ -133,6 +134,11 @@ Owner default_owner(const char* host_path, int fd = -1);
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
+// Shared implementation for chmod_extended(2) and fchmod_extended(2): validates path/fd
+// and sealed macOS volume, authorizes and updates owner when uid/gid are not -1 or
+// KAUTH_UID_NONE/KAUTH_GID_NONE, and updates guest mode when mode != -1 (ACLs ignored).
+int chmod_extended(const char* host_path, int fd, uint32_t uid, uint32_t gid, int32_t mode,
+                   uint32_t euid);
 // Whether mobile may not remove, rename or replace the entry at host_path, which is in an
 // installed app's directory: EACCES_ where the guest's owner and mode of its parent forbid it,
 // else 0 (also outside those directories, and, with `existing`, where there is no such entry).
@@ -142,7 +148,23 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 // On macOS, tracking a document assigns it an ID unless a safe save supplies
 // the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.
+inline constexpr uint32_t UF_COMPRESSED_ = 0x20;
 inline constexpr uint32_t UF_TRACKED_ = 0x40;
+inline constexpr uint32_t SF_DATALESS_ = 0x40000000u;
+inline constexpr char kDecmpfsAttr[] = "user.com.apple.decmpfs";
+inline constexpr uint32_t kDecmpfsMagic = 0x636d7066u;           // 'fpmc'
+inline constexpr uint32_t kDecmpfsDatalessType = 0x80000001u;    // DATALESS_CMPFS_TYPE
+inline constexpr uint32_t kDecmpfsDatalessPkgType = 0x80000002u; // DATALESS_PKG_CMPFS_TYPE
+inline constexpr size_t kDecmpfsHdrSize = 16;
+inline constexpr size_t kDecmpfsMaxSize = 3802;                  // 0xeda (DECMPFS_MAX_SIZE)
+int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len);
+// When flags contains UF_COMPRESSED_ and a valid dataless com.apple.decmpfs attribute is present,
+// synthesizes SF_DATALESS_ into *flags and (for regular type 0x80000001 files) writes the logical
+// uncompressed size into *logical_size.
+void apply_dataless_stat(const char* host_path, int fd, bool follow, bool is_reg,
+                         uint32_t* flags, int64_t* logical_size = nullptr);
+// True when com.apple.decmpfs should be hidden unless XATTR_SHOWCOMPRESSION is requested.
+bool is_decmpfs_hidden(const char* host_path, int fd, bool follow = true);
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
 // The caller holds the inode stripe for the whole comparison and update.
 int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
@@ -151,6 +173,9 @@ int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t ne
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
                      uint32_t* document, bool finish = false, bool* readable = nullptr);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint32_t* document = nullptr);
+int cas_guest_flags(const char* host_path, int fd, uint32_t expected_flags,
+                    uint32_t new_flags, uint32_t* actual_flags_out, bool follow = true);
+uint32_t get_guest_docid(const char* host_path, int fd, uint64_t ino, bool follow = true);
 // The creation time (setattrlist ATTR_CMN_CRTIME), persisted in user.idroid.crtime: Linux
 // keeps no settable birth time. Safari's SandboxBroker stamps a download bundle's creation
 // date and refuses to move the finished file out without it reading back (inferred from its

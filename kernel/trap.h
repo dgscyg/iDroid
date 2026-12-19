@@ -226,6 +226,12 @@ const char* firmlink_mount(const char* guest);
 // The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
 int32_t audit_auid_of(int32_t asid);
 
+// Auto-redeems a received Mach voucher's bank persona for the receiving process, matching
+// XNU's ipc_voucher_receive_postprocessing / bank_task_can_adopt_persona.
+uint32_t voucher_receive_persona(uint32_t sender_persona);
+// Whether the calling process may adopt arbitrary personas (BANK_PERSONA_ADOPT_ANY).
+bool persona_adopt_any();
+
 // Snapshot membership and metadata across session adoption/reclamation. Call outside
 // the IPC lock; message construction already pins its lookup with that lock.
 struct AuditIdentity { int32_t asid, auid; };
