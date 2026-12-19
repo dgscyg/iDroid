@@ -1,11 +1,18 @@
-# iDroid App Store / FairPlay / iCloud 移植补丁与完整复现指南
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-- **基准分支 (`upstream/main`)**：`dbfcdce1`（`https://github.com/tiann/iDroid`）
-- **补丁分支 (`feat/icloud-appstore-port`)**：`ccb027b4`
+# iDroid App Store / FairPlay / iCloud / APNs 移植补丁与完整复现指南
+
+- **基准分支 (`upstream/main`)**：`4dd8a9ad`（`https://github.com/tiann/iDroid`）
+- **补丁分支 (`feat/icloud-appstore-port`)**：`528d4270`（功能修复截至 `a9925f21`，文档/APNs 脚本更新至 `528d4270`）
 - **打包内容**：
-  - `icloud-appstore-port-base-dbfcdce1.patch`：完整补丁（已做敏感信息脱敏，不含任何个人 DSID、MAC、邮箱、密钥或凭证）。
+  - `icloud-appstore-port-base-4dd8a9ad.patch`：完整补丁（已核验无二进制与个人秘密，可直接 `git apply --check` 于 `4dd8a9ad`）。
+  - `icloud-appstore-port-patch-4dd8a9ad.zip`：包含本指南、补丁、全部文档与辅助脚本的压缩包。
+  - `scripts/apns/mint_macos_apns_identity.sh`、`scripts/apns/macos_apns_mint.m`：独立 APNs 推送证书（`apns_identity.p12`）一次性签发脚本（MPL-2.0，适配自 `GIT-LINCC/nx789j-hakios-ios26`）。
   - `scripts/fairplay-relay-prepare.sh`、`scripts/fairplay-relay-swap.sh`：FairPlay arm64e 凭证中继脚本。
-  - `docs/fairplay-credential-relay.md`、`docs/icloud-appstore-progress.md`：FairPlay 中继踩坑记录与移植进度文档。
+  - `docs/apns-setup.md`：APNs 证书签发、导入、验证与 iCloud 同步前置说明。
+  - `docs/icloud-appstore-pitfalls.md`：全链路踩坑点与排查汇总（App Store / FairPlay / APNs / iCloud Photos / iCloud Drive / 内核与工具链）。
+  - `docs/fairplay-credential-relay.md`：FairPlay 中继踩坑记录与完整步骤。
+  - `docs/icloud-appstore-progress.md`：各阶段排查进度与最新状态表。
 
 ---
 
@@ -13,146 +20,109 @@
 
 | 模块 | 当前状态 | 说明 |
 | --- | --- | --- |
-| **App Store 登录与 2FA** | ✅ 已跑通 | 支持 Configurator 会话登录与 2FA（自动向受信任苹果设备推送登录请求，或在其他苹果设备「设置 → Apple 账户 → 登录与安全性 → 获取验证码」手动查看 6 位码）。 |
-| **免费 App 领取授权 + 下载** | ✅ 已跑通 | 已购/已领 App 走 `DownloadDispatch_direct`；从未领过的免费 App 自动走 `MZFinance_cfgCs0` (`buyProduct` `STDQ`) 领授权后再下载。 |
-| **免密直连下载** | ✅ 已跑通 | `cfg_sess` 持久化在本地；已有有效会话时，点免费 App「取得」会在第一轮自动免密接管，不再弹密码框。若 `passwordToken` 在服务端过期（`fail=2034`），会自动擦除旧会话并在下次请求放行密码框刷新。 |
-| **FairPlay 应用解密** | ✅ 已跑通（需一次性导出 `.cred`） | 需先通过一次性的黑苹果/macOS `Music.app` + `unfairplay` 中继导出账号对应的 16 字节 `.cred` 凭证放到 `/private/var/hakios/fairplay/`；之后新下载的同 `kid` App 会由 `installd` 自动调用 `redwood_fpdec` 解密并直接运行，重启不失效。 |
-| **付费 App** | ⚠️ 未验证 | 本补丁主要面向免费 App 与已购应用恢复。 |
-| **iCloud 上传（CloudKit / `cloudd` / `bird`）** | ❌ 尚未完全跑通 | 代码中包含 `cloudd` Persona 规范化、HTTP/3 禁用与 Keychain 兼容层，但实机 iCloud Drive 上传与 `bird` Mach IPC 仍存在未解决的问题，暂不保证可用。 |
-| **APNs 实时推送（`apsd`）** | ❌ 未完全跑通 | 代码支持加载 `/private/var/hakios_sapd/apns_identity.p12` 接管 `apsd` 身份，但无硬件 BAA/Albert 激活环境的设备默认收不到实时 APNs 推送（2FA 需依靠受信任苹果设备或手动获取验证码）。 |
+| **App Store 登录 / 2FA / 条款** | ✅ 已验证 | 支持 Configurator 会话登录与 2FA（`f4fcb0ac`）。 |
+| **App Store 列表图标 / 横幅（`.heic`）** | ✅ 已验证 | 修复 `ipc` 默认 `qlimit=5` 上报与 RMW 缩容，图标/横幅正常加载（`06a72a0f`、`9ab8a0c0`）。 |
+| **App Store 取得应用双弹密码框** | ✅ 已实机验证 | 将无 `x-responding-instance`（`ri=0`）的 HTTP `500/502/504` 纳入 commerce shield 诱饵并重试瞬时 SAP cert/setup 错误，免除二次密码框（`fd8a6989`、`4b996305`、`fd0be723`）。 |
+| **免密直连下载** | ✅ 已验证 | `cfg_sess` 持久化在本地；有效会话下第一轮直接免密接管免费 App，遇到 `fail=2034` 自动擦除刷新（付费 `2019` 不误清）。 |
+| **FairPlay 应用自动解密** | ✅ 已验证（需一次性导出 `.cred`） | 一次性通过 macOS `Music.app` + `unfairplay` 中继导出 16 字节 `.cred` 放到 `/private/var/hakios/fairplay/` 后，新下载同 `kid` App 自动解密运行，重启不失效。 |
+| **APNs 独立推送（`apsd`）** | ✅ 已连通 | 导入专属 `apns_identity.p12` 后，原生 `apsd` 脱离电脑独立长连 `*-courier2.push.apple.com:5223`（`status: 1`）。**iCloud 实时同步、2FA 弹窗、第三方通知均依赖此项。** |
+| **iCloud Photos 同步** | ✅ 已验证 | 恢复 `nebulad` 并放行 `dasd` / `BGSystemTaskScheduler` / CoreDuet 对 `cloudphotod`、`photolibraryd`、`assetsd` 的同步拦截（`d223a8e5`、`66aa4872`）。 |
+| **iCloud Drive 占位符同步（文件夹 + 文件）** | ✅ 已实机验证 | 修复 Persona `AUTO_REDEEM`、APFS dataless `cmpfs` ioctls、`st_blocks=0`、`GET_DIR_STATS -> ENOTDIR`、`O_TRUNC` 清 dataless、`rename` 刷 inode 缓存（`da98e799`、`1e09ad89`、`a479b8d8`）；文件与文件夹占位符均落地，`wharf/propagate` 与 `wharf/delete` 清空。 |
+| **iCloud Drive 文件内容下载（`bird` `4355` → `-1004`）** | 🔄 修复已推送待实机验证 | 实锤 `-[BRCFileProvidingRequestOperation _provideDocument:]` 因 `BRCSystemResourcesManager.isNetworkReachable` 返回 `NO` 而报错 `4355`；`a9925f21` 已接入实时 `SCNetworkReachability` + `nw_path` 探测（含 2s 缓存与延迟加载回调），待 CI 新包实机验证。 |
+| **iCloud Drive 实时推送唤醒（`LaunchEvents`）** | 🔄 已提交待重跑 `fwprep` 验证 | `4f2e2509` 已在 `tools/fwprep/launchd.go` 为 `bird`/`cloudd`/`fileproviderd`/`ckdiscretionaryd`/`nsurlsessiond`/`identityservicesd`/`weatherd` 保留 `LaunchEvents`；**旧设备 rootfs 需重跑 `fwprep` 裁剪 `launchd.plist` 才能生效。** |
 
 ---
 
 ## 二、需要准备的环境
 
-### 1. 编译 iDroid APK 端
-- Linux / macOS 开发机，或直接使用 Fork 仓库的 GitHub Actions `APK` workflow 自动编译。
-- 本地编译需准备：Android NDK、Go、Rust（含 `aarch64-linux-android` 工具链用于 `tools/sapd`）、Xcode / iOS SDK（用于编译 `guest/store`）。
-
-### 2. 提取 FairPlay `.cred` 凭证端（每个 Apple ID / `kid` 仅需一次）
-- **一台临时关闭 SIP（`csrutil disable`）的 macOS 或黑苹果**：需能登录 `Music.app` 并执行「账户 → 授权 → 授权这台电脑」（提供 `CoreFP`、`fairplayd`、`storedownloadd`、`AMPLibraryAgent` 的 `arm64e` 切片以及 `lldb`/Python 硬件断点环境）。
-- **iPhoneOS SDK**（例如 `iPhoneOS27.2.sdk`，脚本中会自动处理 `.tbd` 里的 `arm64e.x1-ios` 架构兼容问题）。
-- **Go 环境（Windows / Linux / macOS 均可）**：用于运行 `unfairplay` 从 `SC Info.sidb` 解出 16 字节 `.cred` 凭证。
-- **Android 手机端**：开启 `adb` 调试，已安装本补丁编译出的 `dev.idroid.panel` APK，且已在 App Store 登录过一次账号（用于确认你自己的 `DSID` 并下载至少一个 App 拿到 `.sinf` 样本）。
+1. **编译 iDroid APK 端**：
+   - 推荐直接推送到你的 Fork 仓库，用 GitHub Actions `APK` workflow 自动编译。
+   - 本地编译需：Android NDK、Go、Rust（含 `aarch64-linux-android`）、Xcode / iOS SDK（`inject_store26.m` 仅在 macOS 编译）。
+2. **APNs 独立推送身份签发（强烈建议，iCloud 实时同步与 2FA 弹窗前置）**：
+   - 一台可联网、临时关闭 SIP（`csrutil status` 为 `disabled`）的 macOS 虚拟机或旧 Mac（Intel `x86_64` 或 Apple Silicon 均可），已装 Xcode Command Line Tools。
+   - 详见 [docs/apns-setup.md](docs/apns-setup.md)。
+3. **FairPlay `.cred` 凭证提取（每个 Apple ID / `kid` 仅需一次）**：
+   - 一台临时关闭 SIP 的 Intel macOS 15 虚拟机或旧 Mac（登录同一 Apple ID 的 `Music.app`）+ `iPhoneOS27.2.sdk` + Go 环境（运行 `unfairplay`）。
+   - 详见 [docs/fairplay-credential-relay.md](docs/fairplay-credential-relay.md)。
 
 ---
 
 ## 三、应用 Patch 并编译 APK
 
 ```sh
-# 1. 拉取官方上游 main 并切出新分支
+# 1. 拉取官方上游 main 并切出新分支（基准 4dd8a9ad）
 git remote add upstream https://github.com/tiann/iDroid.git 2>/dev/null || true
 git fetch upstream
-git checkout -b feat/icloud-appstore-port upstream/main
+git checkout -b feat/icloud-appstore-port 4dd8a9ad
 
 # 2. 校验并应用补丁
-git apply --stat icloud-appstore-port-base-dbfcdce1.patch
-git apply --check icloud-appstore-port-base-dbfcdce1.patch
-git apply --3way icloud-appstore-port-base-dbfcdce1.patch
+git apply --stat icloud-appstore-port-base-4dd8a9ad.patch
+git apply --check icloud-appstore-port-base-4dd8a9ad.patch
+git apply --3way icloud-appstore-port-base-4dd8a9ad.patch
 
-# 3. 带 DCO 签名提交（如需提 PR）
+# 3. 带 DCO 签名提交并推送触发 GitHub Actions 编译 APK
 git add -A
 git commit -s -m "feat: port iCloud, standalone APNs, and App Store FairPlay support"
 git push -u origin feat/icloud-appstore-port
 ```
 
-推送到你自己的 GitHub 仓库后，直接在 Actions 里等待 `APK` workflow 编译完成，下载产物解压并用 `adb install -r idroid.apk` 安装到手机。
+下载 Actions `APK` workflow 产物后执行 `adb install -r idroid.apk`。
 
 ---
 
-## 四、App Store 首次登录与免密使用
+## 四、配置 APNs 独立推送（iCloud 同步必看）
 
-1. 打开 iDroid 应用设置，确认已启用 Store / `sapd` / `anisette` 相关开关并启动 iOS。
-2. 在 App Store 搜索任意免费应用点「取得」：
-   - **首次使用**：会弹出系统密码框，输入 Apple ID 密码后，后台 `redwood_anisetted` 会自动向你的其他受信任苹果设备推送「Apple ID 登录请求」（点击「允许」拿到 6 位数字），并在 iDroid 弹出 2FA 输入框填入确认。
-   - **之后使用**：`cfg_sess` 已持久化在本地，再点任何免费应用「取得」时，会在第一轮直接免密接管，**不再弹密码框和 2FA**，直接开始下载。
-   - **注意**：此时新下载的加密应用若还没部署 FairPlay `.cred` 凭证，点开会因为页未解密而闪退（`signal 11` 或 `mremap_encrypted() => -1`），继续完成第五步即可解决。
+由于 **iCloud Photos / iCloud Drive 实时同步、受信任设备 2FA 弹窗与 App 通知横幅均依赖 APNs `courier.push.apple.com:5223` 长连接**，建议先完成此步（详细说明与排障见 [docs/apns-setup.md](docs/apns-setup.md)）：
+
+1. **在已关 SIP 的 macOS 一次性签发专属 `apns_identity.p12`**（不触碰宿主机 `/Library/Keychains/apsd.keychain`）：
+   ```bash
+   chmod +x scripts/apns/mint_macos_apns_identity.sh
+   ./scripts/apns/mint_macos_apns_identity.sh --out-dir "$HOME/.local/share/idroid-apns"
+   ```
+   签发完即可恢复 SIP 并关闭 macOS 虚拟机。
+2. **导入到 iDroid**：
+   - **推荐**：打开 **iDroid 设置 → Import APNs identity (.p12)** 选择文件，App 会自动原子写入主路径与沙箱回退路径并设 `0600`。
+   - **或使用 `adb` + `tar`**（切勿用 `adb exec-in tee` 传二进制）：
+     ```powershell
+     & "$env:SystemRoot\System32\tar.exe" -C path\to\idroid-apns -cf apns_p12.tar apns_identity.p12
+     ```
+     ```powershell
+     adb shell "run-as dev.idroid.panel mkdir -p files/root/private/var/hakios_sapd files/root/private/var/mobile/Library/ApplePushService"
+     cmd /c "adb exec-in run-as dev.idroid.panel tar -C files/root/private/var/hakios_sapd -xf - < apns_p12.tar"
+     cmd /c "adb exec-in run-as dev.idroid.panel tar -C files/root/private/var/mobile/Library/ApplePushService -xf - < apns_p12.tar"
+     adb shell "run-as dev.idroid.panel chmod 600 files/root/private/var/hakios_sapd/apns_identity.p12 files/root/private/var/mobile/Library/ApplePushService/apns_identity.p12"
+     ```
+3. **清理旧静态 Token**（若曾导入过）：
+   ```powershell
+   adb shell "run-as dev.idroid.panel rm -f files/root/private/var/hakios_sapd/apns_token.txt"
+   ```
+4. **旧设备 rootfs 提醒**：本补丁中 `tools/fwprep/launchd.go` 为 Drive 相关守护进程保留了 `LaunchEvents`；如果你使用的是旧版 rootfs，需要重新执行一次新版 `fwprep` 裁剪 `launchd.plist`，APNs 推送才能按需唤醒 `bird` / `cloudd` / `fileproviderd` / `ckdiscretionaryd`。
 
 ---
 
-## 五、FairPlay 凭证一次性提取步骤（解决新下载应用闪退）
+## 五、App Store 登录与 FairPlay 凭证提取
 
-完整细节与原理见包内 `docs/fairplay-credential-relay.md`，以下为可复现主流程（以下命令中的 `<YOUR_DSID>`、`<YOUR_MAC_12HEX>` 请替换为你自己的账号 DSID 与 12 位 MAC）：
+1. 启用 Store / `sapd` / `anisette` 相关设置并启动 iOS；在 App Store 搜索免费应用点「取得」，首次输入密码并填入 2FA 验证码即可开始下载。后续免费应用在会话有效期内免密直连下载。
+2. 解决新下载应用闪退（`cryptid=1`）：按 [docs/fairplay-credential-relay.md](docs/fairplay-credential-relay.md) 使用 `scripts/fairplay-relay-prepare.sh` + `scripts/fairplay-relay-swap.sh` + `unfairplay` 提取 16 字节 `.cred`，放入 `files/root/private/var/hakios/fairplay/<USER_8HEX>_<KID_8HEX>.cred`（`0600`）即可自动解密并持久化。
 
-### 第 1 步（macOS / 黑苹果）：抽切片并编译中继组件
-可直接使用随包附带的 `scripts/fairplay-relay-prepare.sh`：
-```zsh
-# 1. 从本机抽取 arm64e 切片到 /tmp/vm_slices（需要关闭 SIP 或可读系统缓存/二进制）
-# 2. 准备 iPhoneOS27.2.sdk 到 /tmp/sdks/iPhoneOS27.2.sdk
-# 3. 运行准备脚本（已内置修复 .tbd 中 arm64e.x1-ios 与 -Wl,-reexport_framework 链接报错）
-bash scripts/fairplay-relay-prepare.sh \
-  --slices-dir /tmp/vm_slices \
-  --sdk /tmp/sdks/iPhoneOS27.2.sdk \
-  --out-dir /tmp/fp_out
-```
-打包产物传给手机：
-```zsh
-COPYFILE_DISABLE=1 tar -C /tmp/fp_out -cf /tmp/fp_out.tar .
-```
+---
 
-### 第 2 步（电脑 → 手机）：运行 `e2e_arm64e_wait` 生成 `kb_tx2.bin`
-> ⚠️ **路径陷阱**：`ikernel` 挂载在 `files/root` 下，guest 看到的 `/tmp/fp_test` 对应宿主路径是 `files/root/private/var/tmp/fp_test`（**不是** `files/root/private/tmp/fp_test`）。
+## 六、踩坑与排查速查
+
+完整踩坑清单、根因分析与噪音日志排除请直接查阅 **[docs/icloud-appstore-pitfalls.md](docs/icloud-appstore-pitfalls.md)**，常用诊断命令：
 
 ```powershell
-# 创建目录并解包 /tmp/fp_out.tar 到 files/root/private/var/tmp/fp_test
-adb shell "run-as dev.idroid.panel mkdir -p files/root/private/var/tmp/fp_test/CoreFP.framework/Versions/A/Resources 'files/root/private/var/tmp/fp_test/arm64e_enroll/SC Info' files/dev/fp_run"
-cmd /c "adb exec-in run-as dev.idroid.panel tar -C files/root/private/var/tmp/fp_test -xf - < fp_out.tar"
-adb shell "run-as dev.idroid.panel cp files/root/private/var/tmp/fp_test/CoreFP_ios.dylib files/root/private/var/tmp/fp_test/CoreFP.framework/Versions/A/CoreFP"
-adb shell "run-as dev.idroid.panel cp files/root/private/var/tmp/fp_test/CoreFP.icxs files/root/private/var/tmp/fp_test/CoreFP.framework/Versions/A/Resources/CoreFP.icxs"
-adb shell "run-as dev.idroid.panel chmod 755 files/root/private/var/tmp/fp_test/e2e_arm64e_wait"
-
-# 在终端 A 启动等待进程（看到 READY_FOR_KEYBAG 后保持运行不要关）
-$apkPath = ((adb shell "pm path dev.idroid.panel" | Select-Object -First 1).Trim()) -replace '^package:',''
-$ik = ($apkPath -replace '/base\.apk$','') + '/lib/arm64/libikernel.so'
-adb shell "run-as dev.idroid.panel $ik --root files/root --scratch files/dev/fp_run --panel-port 0 -e DYLD_INSERT_LIBRARIES=/tmp/fp_test/libinproc_fpd.dylib -e FP_FPSD_ROOT=/tmp/fp_test/arm64e_enroll -e FP_MAC_HEX=<YOUR_MAC_12HEX> -e FP_DSID=<YOUR_DSID> /tmp/fp_test/e2e_arm64e_wait"
+# 查看 APNs / bird / dasd / cloudd / 商店关键日志
+adb shell "run-as dev.idroid.panel cat files/root/private/var/tmp/appstore_diag.log" | Select-String -Pattern 'loaded standalone P12|courier\.push\.apple\.com|BRCSystemResourcesManager|bird4355|4355|cfg_hop|cfg_auth' | Select-Object -Last 40
 ```
-在另一个终端拉出 `kb_tx2.bin` 并传到 macOS 的 `/tmp/fpd_test/nx_kb_tx2.bin`。
 
-### 第 3 步（macOS / 黑苹果）：拦截 `Music.app` 授权交换 `server_div.bin` / `server_kb.bin`
-使用 `scripts/fairplay-relay-swap.sh`（需 `sudo` 权限附加 `Music.app`）：
-```zsh
-bash scripts/fairplay-relay-swap.sh --kbsync /tmp/fpd_test/nx_kb_tx2.bin --out-dir /tmp/fpd_test/captured_swap
+```powershell
+# 查看 FairPlay 自动解密日志与商店控制台
+adb shell "run-as dev.idroid.panel cat files/root/private/var/log/redwood_fpdec.log"
+adb shell "run-as dev.idroid.panel tail -n 80 files/root/private/var/tmp/store_console.log"
 ```
-脚本就绪后，在 macOS 的 `Music.app` 菜单点「账户 → 授权 → 授权这台电脑」并完成登录，等待终端打印 `DETACHED cleanly.`。
 
-### 第 4 步（手机端导入 keybag 并用 `unfairplay` 解出 `.cred`）
-1. 把 `/tmp/fpd_test/captured_swap/server_div.bin` 与 `server_kb.bin` 放进手机 `files/root/private/var/tmp/fp_test/arm64e_enroll/`，然后创建触发文件：
-   ```powershell
-   adb shell "run-as dev.idroid.panel touch files/root/private/var/tmp/fp_test/arm64e_enroll/go.flag"
-   ```
-   终端 A 会打印 `FPImportDiversityBag rc=0`、`FPImportKeybag rc=0` 与 `WRITTEN SC Info.sidb`。
-2. 从手机拉出 `SC Info.sidb` 和任意一个已下载 App 的 `.sinf`：
-   ```powershell
-   cmd /c "adb exec-out run-as dev.idroid.panel cat ""files/root/private/var/tmp/fp_test/arm64e_enroll/SC Info/SC Info.sidb"" > sc_info.sidb"
-   $sinf = (adb shell "run-as dev.idroid.panel find files/root/private/var/containers/Bundle/Application -maxdepth 4 -name '*.sinf'" | Select-Object -First 1).Trim()
-   cmd /c "adb exec-out run-as dev.idroid.panel cat $sinf > app.sinf"
-   ```
-3. 使用 `unfairplay` + `probe_arm64e` 解出 16 字节凭证：
-   - ⚠️ **踩坑提示**：确保 `internal/recovery/probe_export.go` 里遍历 `kid` 时包含目标 `.sinf` 里的 `keyID`（例如改为 `[]uint32{keyID, 1, 2, 3, 4}`，不要写死 `{1, 2}`，否则遇到 `kid=3` 会报 `0 hits`）。
-   ```sh
-   go run ./cmd/probe_arm64e --sinf app.sinf --sidb sc_info.sidb --mac <YOUR_MAC_12HEX> --out credential.bin
-   ```
-   输出会显示 `PASS! selector=<USER_8HEX>:<KID_8HEX> ...`。
-4. 把 `credential.bin` 推入手机 `/private/var/hakios/fairplay/<USER_8HEX>_<KID_8HEX>.cred`（权限 `0600`），并执行一次全量解密：
-   ```powershell
-   cmd /c "adb exec-in run-as dev.idroid.panel tee files/root/private/var/hakios/fairplay/<USER_8HEX>_<KID_8HEX>.cred >NUL < credential.bin"
-   adb shell "run-as dev.idroid.panel chmod 600 files/root/private/var/hakios/fairplay/<USER_8HEX>_<KID_8HEX>.cred"
-   adb shell "run-as dev.idroid.panel $ik --root files/root --scratch files/dev/fp_run --panel-port 0 /usr/libexec/redwood_fpdec --scan-installed --json"
-   ```
-   看到 `"errors":0` 且 `binaries_decrypted > 0` 后即可直接打开 App！之后商店新下的同 `kid` App 都会自动解密。
-
----
-
-## 六、常见踩坑与排查
-
-1. **新下的 App 打开还是闪退，`redwood_fpdec.log` 里显示 `rc=1`**：
-   - 运行 `redwood_fpdec --scan-installed --json`，如果看到 `"status":"unmatched_selector"`，说明你的账号服务端把新 App 的密钥版本号 `kid` 递增到了新值（例如老 App 是 `00000002`，新 App 是 `00000003`）。
-   - 用新 App 的 `.sinf` 再跑一次上面的中继补导出 `<USER_8HEX>_00000003.cred` 即可，旧的 `.cred` 与新的 `.cred` 共存，重启不失效。
-2. **新免费 App 点「取得」报错 `fail=2034` 并重新弹密码框**：
-   - 说明本地持久化的 `cfg_sess` 里 `passwordToken` 已在服务端过期。代码会自动擦除过期会话，再点一次「取得」输入密码刷新即可。
-3. **常用日志排查命令**：
-   ```powershell
-   adb shell "run-as dev.idroid.panel tail -n 80 files/root/private/var/tmp/store_console.log"
-   adb shell "run-as dev.idroid.panel cat files/root/private/var/log/redwood_fpdec.log"
-   adb shell "run-as dev.idroid.panel tail -n 120 files/ikernel.log"
-   ```
+```powershell
+# 检查 iCloud Drive 本地目录与占位符大小
+adb shell "run-as dev.idroid.panel ls -la 'files/root/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs'"
+```

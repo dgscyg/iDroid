@@ -1,7 +1,24 @@
 # iCloud（文件）与 App Store 排查进度与问题梳理
 
-日期：2026-12-17  
-分支：`feat/icloud-appstore-port`（PR #1，已合并上游 `upstream/main` `e8f8d3c`）
+日期：2026-12-19
+
+分支：`feat/icloud-appstore-port`（基准 `upstream/main` `4dd8a9ad`，最新 `a9925f21`）
+
+> 最新踩坑汇总见 [icloud-appstore-pitfalls.md](icloud-appstore-pitfalls.md)，独立 APNs 证书签发与导入见 [apns-setup.md](apns-setup.md)，FairPlay 凭证中继见 [fairplay-credential-relay.md](fairplay-credential-relay.md)。
+
+## 零、2026-12-19 最新验证状态
+
+| 模块 | 状态 | 关键提交 / 备注 |
+| --- | --- | --- |
+| App Store 登录 / 2FA / 条款 | ✅ 已验证 | `f4fcb0ac` |
+| App Store 列表图标 / 横幅（`.heic`） | ✅ 已验证 | `06a72a0f`、`9ab8a0c0` |
+| App Store 取得应用双弹密码框 | ✅ 已实机验证 | `fd8a6989`、`4b996305`、`fd0be723`（`ri=0` HTTP 500/502/504 诱饵与瞬时 SAP 重试） |
+| FairPlay 应用自动解密 | ✅ 已验证（需一次性导出 `.cred`） | `5e55082f`、`c9b031c0` |
+| APNs 独立推送（`apsd`） | ✅ 已连通 | `26-courier2.push.apple.com:5223` `status: 1`；见 [apns-setup.md](apns-setup.md) |
+| iCloud Photos 同步（`cloudphotod` / `dasd` / `assetsd`） | ✅ 已验证 | `d223a8e5`、`66aa4872` |
+| iCloud Drive 占位符同步（文件夹 + 文件） | ✅ 已实机验证 | `da98e799`、`1e09ad89`、`a479b8d8`、`9ab8a0c0`、`4f2e2509`（`wharf/propagate` 与 `wharf/delete` 清空） |
+| iCloud Drive 文件内容下载（`bird` `4355` → `-1004`） | 🔄 修复已推送待实机验证 | `a9925f21`（hook `BRCSystemResourcesManager.isNetworkReachable` 实时探测 `SCNetworkReachability` + `nw_path`） |
+| 实时推送唤醒（`LaunchEvents`） | 🔄 已提交待重跑 `fwprep` 验证 | `4f2e2509`（旧设备 rootfs 需重裁剪 `launchd.plist`） |
 
 ---
 
