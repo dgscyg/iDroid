@@ -1,12 +1,12 @@
 # iCloud（文件）与 App Store 排查进度与问题梳理
 
-日期：2026-12-19
+日期：2026-12-20
 
-分支：`feat/icloud-appstore-port`（基准 `upstream/main` `4dd8a9ad`，最新 `a9925f21`）
+分支：`feat/icloud-appstore-port`（基准 `upstream/main` `4dd8a9ad`，代码提交至 `d5c739f4` 并完成临时诊断日志清理）
 
 > 最新踩坑汇总见 [icloud-appstore-pitfalls.md](icloud-appstore-pitfalls.md)，独立 APNs 证书签发与导入见 [apns-setup.md](apns-setup.md)，FairPlay 凭证中继见 [fairplay-credential-relay.md](fairplay-credential-relay.md)。
 
-## 零、2026-12-19 最新验证状态
+## 零、2026-12-20 最新验证状态
 
 | 模块 | 状态 | 关键提交 / 备注 |
 | --- | --- | --- |
@@ -14,11 +14,16 @@
 | App Store 列表图标 / 横幅（`.heic`） | ✅ 已验证 | `06a72a0f`、`9ab8a0c0` |
 | App Store 取得应用双弹密码框 | ✅ 已实机验证 | `fd8a6989`、`4b996305`、`fd0be723`（`ri=0` HTTP 500/502/504 诱饵与瞬时 SAP 重试） |
 | FairPlay 应用自动解密 | ✅ 已验证（需一次性导出 `.cred`） | `5e55082f`、`c9b031c0` |
-| APNs 独立推送（`apsd`） | ✅ 已连通 | `26-courier2.push.apple.com:5223` `status: 1`；见 [apns-setup.md](apns-setup.md) |
+| APNs 独立推送（`apsd`） | ✅ 已连通并实机确认 | `26-courier2.push.apple.com:5223` `status: 1`；`d5c739f4` 日志确认加载独立 P12（`p12_bytes=1693 cert_bytes=674`）；见 [apns-setup.md](apns-setup.md) |
 | iCloud Photos 同步（`cloudphotod` / `dasd` / `assetsd`） | ✅ 已验证 | `d223a8e5`、`66aa4872` |
 | iCloud Drive 占位符同步（文件夹 + 文件） | ✅ 已实机验证 | `da98e799`、`1e09ad89`、`a479b8d8`、`9ab8a0c0`、`4f2e2509`（`wharf/propagate` 与 `wharf/delete` 清空） |
-| iCloud Drive 文件内容下载（`bird` `4355` → `-1004`） | 🔄 修复已推送待实机验证 | `a9925f21`（hook `BRCSystemResourcesManager.isNetworkReachable` 实时探测 `SCNetworkReachability` + `nw_path`） |
-| 实时推送唤醒（`LaunchEvents`） | 🔄 已提交待重跑 `fwprep` 验证 | `4f2e2509`（旧设备 rootfs 需重裁剪 `launchd.plist`） |
+| iCloud Drive 文件内容下载与打开 | ✅ 已实机验证 | `a9925f21`+`ae2677a4`（清 `4355`）、`99274182`（清 `3003`）、`7ea642e3`+`1b2b0e49`（隐藏并清除残留 `decmpfs`）、`d5c739f4`（`_IOWR` 与原子 `set_dataless_cmpfs_attrs`）；完整 `885,039 B` JPEG 可在 Files 正常打开 |
+| 实时推送唤醒（`LaunchEvents` / `itunescloudd`） | ✅ 规则已生效 | `a69096b8` 将 `launchdPruneVersion` 升至 `p1-2-v36`，实机确认 `com.apple.itunescloudd` 已恢复进 `launchd.plist` |
+| iCloud Drive 移除下载（`evictItem`） | ⚠️ 暂未闭环 | 完整文件可见“移除下载”菜单但未逐出；`fileproviderd` 见 `-2014/-2001`、`4099`、`3328`（`NSFeatureUnsupportedError`）、`VFSFileError:1`；早期 `0 B` 旧文件为历史中止残留 |
+| Music（`Music` + `itunescloudd`） | ⚠️ 部分打通 | `media store hooks`、`reverse push` 关闭与 `mescal:9`（`sapd` `47->501 B` / `20->501 B`）已验证；剩余 `ICFPSAPContext` `-7500`、`SonicKit` 硬件 FairPlay、`-7402/-7901`、`sf` `,29` vs `,13` 与缺失 DB 目录 |
+| Find My（`FindMy` 系列守护进程） | ⚠️ 部分打通 | `findmydeviced` 已命中 `fm_nsurl`（`HTTP 200`，Activation Lock `-42899/-45017` 为结构边界）；`findmylocated` 未触发 `fm_nsurl` 且 `initClient` 仍 `401`；`searchpartyd` `postMetrics: 401` |
+| Watch（`Bridge`） | ⛔ 按预期禁用 | 无 BLE 链路（`tools/fwprep/launchd.go`） |
+| 临时诊断日志清理 | ✅ 已完成 | 移除 `fp_ql_logs`、`wharf`/`cas_flags`/`setattr`/`decmpfs` 成功日志及 `bird4355`/`birdsql12` 回溯（保留失败专用 `fail_log`） |
 
 ---
 

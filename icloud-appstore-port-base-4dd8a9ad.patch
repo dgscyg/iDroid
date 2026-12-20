@@ -695,15 +695,15 @@ index 00000000..c525a271
 +on the macOS host once finished.
 diff --git a/docs/icloud-appstore-pitfalls.md b/docs/icloud-appstore-pitfalls.md
 new file mode 100644
-index 00000000..cf120b58
+index 00000000..5a0d0f04
 --- /dev/null
 +++ b/docs/icloud-appstore-pitfalls.md
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,122 @@
 +<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 +
 +# iCloud / APNs / App Store / FairPlay 移植踩坑汇总
 +
-+本文档汇总 `feat/icloud-appstore-port` 分支（基准 `upstream/main` `4dd8a9ad`，截至 `a9925f21`）在无 SEP 的 Android / iDroid 上打通 **App Store、FairPlay 自动解密、APNs 独立推送、iCloud Photos、iCloud Drive（Files）** 过程中踩过的所有关键坑、根因与已验证修复。
++本文档汇总 `feat/icloud-appstore-port` 分支（基准 `upstream/main` `4dd8a9ad`，代码提交至 `d5c739f4` 并完成临时诊断日志清理）在无 SEP 的 Android / iDroid 上打通 **App Store、FairPlay 自动解密、APNs 独立推送、iCloud Photos、iCloud Drive（Files）**，以及排查 **Music / Find My / Watch** 边界过程中踩过的关键坑、根因与已验证修复。
 +
 +相关专题文档：
 +- APNs 证书签发与导入：[apns-setup.md](apns-setup.md)
@@ -722,7 +722,7 @@ index 00000000..cf120b58
 +| 4 | **取得应用时输入一次密码后对勾转圈，又拉起第二次密码框，二次输入后正常下载** | `cfg_hop` 日志证实首轮在 `hop=1` 命中无 `x-responding-instance`（`ri=0`）的 nginx `500 Internal Server Error` HTML 诱饵（`len=170`）；`rw_auth_configurator_is_shield_decoy()` 原先只重试 `204/301/302/403/404/503`，漏掉了 **`500/502/504`**，且未重试瞬时 SAP cert/setup 错误 | 将 `ri=0` HTTP `500/502/504` 纳入 commerce shield 诱饵并重试瞬时 `cfg_auth` SAP cert/setup 错误（`fd8a6989` / `4b996305` / `fd0be723`） |
 +| 5 | 已有有效会话时点免费 App 仍弹密码框 | 第一轮未优先使用本地持久化 `cfg_sess` 接管 | Round-1 免费 App 在有 `cfg_sess` 时免密接管（`4b718383`）；付费 App 或 `fail=2034`（token 过期）仍正常放行密码框，遇到付费 `2019` 不误清 `cfg_session`（`b3640f02`） |
 +| 6 | App Store 列表图标 / 横幅异常（`.heic`） | `ipc` 查询 `qlimit` 返回 `0` 导致 HEIC RPC 背压阻塞 | 对未显式设置的端口按默认 `qlimit=5` 上报（`06a72a0f`），且 `port_set_attributes` 不把默认 `5` 写回成显式值（`9ab8a0c0`） |
-+| 7 | `idroid-inject.conf` 合并或重打包后漏掉进程 | 列表遗漏导致 `dasd`/`assetsd`/`ckdiscretionaryd`/FileProvider 未被注入 | 恢复并核对 `guest/store/idroid-inject.conf`（`f4fcb0ac` / `4f2e2509`） |
++| 7 | `idroid-inject.conf` 合并或重打包后漏掉进程 | 列表遗漏导致 `dasd`/`assetsd`/`ckdiscretionaryd`/FileProvider 未被注入 | 恢复并核对 `guest/store/idroid-inject.conf`（`f4fcb0ac` / `4f2e2509` / `a69096b8` / `1b2b0e49`） |
 +
 +---
 +
@@ -744,8 +744,8 @@ index 00000000..cf120b58
 +3. **`.p12` 权限与封装陷阱**：
 +   - 权限不是 `0600` 会被安全检查拒绝（`errno=13`），且建议主路径（`/private/var/hakios_sapd/`）和沙箱回退路径（`/private/var/mobile/Library/ApplePushService/`）各放一份。
 +   - OpenSSL 3 默认 AES/PBES2 封装会导致 `SecPKCS12Import` 报 `-25293`，必须用 `-certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1`。
-+4. **`tools/fwprep/launchd.go` 裁剪掉了 `LaunchEvents`**：旧版本会剥离系统守护进程的 `LaunchEvents`，导致 APNs 收到推送也无法按需唤醒 Drive 守护进程；`4f2e2509` 已为 `weatherd` / `bird` / `cloudd` / `fileproviderd` / `ckdiscretionaryd` / `nsurlsessiond` / `identityservicesd` 保留 `LaunchEvents`。**注意：已有设备 rootfs 需重新跑 `fwprep` 裁剪 `launchd.plist` 才能生效。**
-+5. **旧 `apns_token.txt` 干扰**：切到原生独立 `apns_identity.p12` 后务必删除静态 `apns_token.txt`，避免 `akd` 继续读旧值。
++4. **`tools/fwprep/launchd.go` 裁剪掉了 `LaunchEvents` 且未递增 `launchdPruneVersion`**：旧版本会剥离系统守护进程的 `LaunchEvents` 与 `com.apple.itunescloudd`；`4f2e2509` / `7ea642e3` 修改规则后因 `launchdPruneVersion` 仍停在 `p1-2-v35`，已有设备在开机时直接走了 `pruneLaunchdCache()` 早退。`a69096b8` 将版本递增为 **`p1-2-v36`**，实机已确认 `.launchd.pruned` 更新且 `com.apple.itunescloudd` 恢复进 `launchd.plist`（不在 `disabled.plist`）。
++5. **旧 `apns_token.txt` 干扰**：切到原生独立 `apns_identity.p12` 后务必删除静态 `apns_token.txt`，避免 `akd` 继续读旧值。实机已确认 `apsd` 日志打印 `loaded standalone P12 identity (p12_bytes=1693 cert_bytes=674)`。
 +
 +---
 +
@@ -768,7 +768,10 @@ index 00000000..cf120b58
 +| 3 | `fileproviderd` 崩溃循环（`Non matching personas` / `Code=18`） | `ikernel` 未按 XNU `AUTO_REDEEM` 重置收到的 `persona 200` voucher；早期修复又引入 `proc/ipc` 锁序死锁卡开机 | 按 XNU 语义实现 `AUTO_REDEEM` 与 `BANK_PERSONA_ADOPT_ANY`（`f091220f`），并引入无锁 `proc::self_persona()` 消除死锁（`213dbeef`） |
 +| 4 | PCS / Keychain 写失败、云盘身份 401 | 无 SEP 下 `akpu` 写失败；`com.apple.sbd` 未就绪或身份未对齐 | `cdpd` / `com.apple.sbd` 兼容与 `kCore` 豁免、对齐 `sbd` iCloud 身份与 BAA opt-out（`cba86d23` / `bebe78f5` / `7de9ae8e` / `7b651ceb`） |
 +| 5 | 远程文件落地报 `DocumentWharfError.itemChangedInWharfDuringUnload` / `POSIX 70`（旧的 NFS 文件处理） | 缺少 APFS dataless `cmpfs` ioctls / `SF_DATALESS` / `FSIOC_CAS_BSDFLAGS` 语义；且 dataless 占位文件仍上报非零 `st_blocks`、`GET_DIR_STATS` 对普通文件未返回 `ENOTDIR` | 实现 dataless `cmpfs` ioctls 与 `delete(2)`（`da98e799`）；dataless 文件 `st_blocks=0` 且 `GET_DIR_STATS` 返回 `ENOTDIR`（`1e09ad89`）；补 `O_TRUNC`/`ftruncate` 清 dataless、`rename` 刷 inode 缓存、`getattrlist`/`fgetattrlist` 加锁（`a479b8d8`）—— **已实机验证占位符全部落地，`wharf/propagate` 与 `wharf/delete` 清空** |
-+| 6 | **Files 列表可见文件，但点开下载提示“无法下载，你的设备未能连接服务器”（`NSCocoaErrorDomain:4355` → `NSFileProviderErrorDomain:-1004`）** | 对设备 `dyld_shared_cache` 反汇编 `iCloudDriveCore` 实锤：`-[BRCFileProvidingRequestOperation _provideDocument:]` 调 `startDownloadInTask:` 返回 `NO`、`isCancelled` 返回 `NO` 后，调用 **`[[BRCSystemResourcesManager manager] isNetworkReachable]`** 返回 `NO`，直接抛裸 `NSError(NSCocoaErrorDomain, 4355, nil)`（与 `Preferences` 中 `AKNetworkObserver.isNetworkReachable` 同源） | 共享并加固 [`rw_probe_os_reachable`](../guest/store/inject_store26.m#L23545-L23648)（`SCNetworkReachability` + `nw_path_evaluator` 实时探测、2s 缓存、`nw_release`→`os_release`→`objc_release` 回退、`nw_path_evaluator_cancel`），hook `-[BRCSystemResourcesManager isNetworkReachable]`（含延迟加载 `add_image` 回调），仅在原返回 `NO` 且实时可达时翻转为 `YES`（`a9925f21`，待 CI 新包实机验证） |
++| 6 | **Files 列表可见文件，但点开下载提示“无法下载，你的设备未能连接服务器”（`NSCocoaErrorDomain:4355` → `NSFileProviderErrorDomain:-1004`）** | `iCloudDriveCore` 反汇编实锤两处：① `-[BRCFileProvidingRequestOperation _provideDocument:]` 调 `[[BRCSystemResourcesManager manager] isNetworkReachable]` 返回 `NO`（`0x1b4a60`）；② `addReachabilityObserver:`（`0x1b4c4c`）直接读取内部原始 `BOOL` ivar `+0x30 = 0` 并同步派发 `networkReachabilityChanged:NO`（`0x1b5044`），取消已入队下载 | 共享 [`rw_probe_os_reachable`](../guest/store/inject_store26.m#L23612)（`SCNetworkReachability` + `nw_path` 实时探测、2s 缓存、`nw_release` 回退），同步 `NetworkReachable` ivar 并 hook `addReachabilityObserver:` / `_setNetworkReachable:` / `reachabilityMonitor:didChangeReachabilityStatusTo:` / `networkReachabilityChanged:` / `BRReachabilityMonitor.isNetworkReachable`（`a9925f21` + `ae2677a4`，**已实机验证 `4355` 消除，预览图与文件大小已可见**） |
++| 7 | **下载可见预览图与文件大小，但打开提示“文件已损坏”且变 `0 KB`（`CKInternalErrorDomain:3003 generation counter mismatch`）** | `kernel/bsd_fs.cpp` 计算 `ATTR_CMN_GEN_COUNT` (`0x80000`) 时混入了 Linux `st_ctim`；Linux 上 `setxattr`/`chmod`/`chflags`/`fsctl` 等纯元数据操作都会推进 `st_ctim.tv_nsec`（实机三组 `old ^ new` 末字节全为 `0x00`，与 Android 4ms tick 对齐），导致 CloudKit 在 `CKAsset` 校验阶段误判文件被改写而中止并清空目标文件 | 从 `ATTR_CMN_GEN_COUNT` 移除 `st_ctim`，仅基于 `st_mtim` 与 `st_size` 计算（`99274182`，**已实机验证 `3003` 消失，完整 885,039 B JPEG 落盘**） |
++| 8 | **文件已完整落盘（`ff d8 ff e0 ...`），但“文件”App 打开仍提示已损坏 / 变 `0 KB`** | `user.idroid.flags` 已清掉 `UF_COMPRESSED_` (`0x20`) 变为 `0x40` (`@`)，但 `set_guest_flags` 未同步删除 `user.com.apple.decmpfs`，`clone_file` 也未跳过它；且旧版 `is_decmpfs_hidden()` 在清掉 `UF_COMPRESSED_` 后把残留 `decmpfs` 暴露给了 `flistxattr`/`Files`/`QuickLook` | 清 `UF_COMPRESSED_` 时同步移除 `kDecmpfsAttr`、`clone_file` 跳过它（`7ea642e3`）；`is_decmpfs_hidden()` 始终隐藏无 `XATTR_SHOWCOMPRESSION` 的 `com.apple.decmpfs` 并拒绝 guest 直接 `setxattr`/`fsetxattr` 写入（`1b2b0e49`，**已实机验证完整 JPEG 可在 Files 中正常打开**） |
++| 9 | **`fsctl` `_IOWR` 被误清零与 `decmpfs` 非原子写入** | `fsctl_call` `default:` 曾无差别清零 `_IOWR` 调用方缓冲；`set_dataless_cmpfs_attrs` 未在失败时回滚 xattr/flags；`find_sync_root_inode` 未区分 `include_self`；`fs_call` 留有死 `B_fsctl`/`B_ffsctl` 分支 | 显式处理 `0xc0184a4fu`（`APFSIOC_UPDATE_PURGENCY_RESTORE`）与 `0xc0304a6fu`（`APFSIOC_SET_PURGEABLE_EXT`），`default:` 仅清零纯 `_IOR`；`set_dataless_cmpfs_attrs` 改为先写 xattr+flags 再 `truncate(0)` 并带回滚与失败日志；修正 `find_sync_root_inode(include_self)` 并删除死分支（`d5c739f4`） |
 +
 +### 容易误导排查的“噪音 / 陈旧残留”
 +以下日志/文件已逐一排除，不要被带偏：
@@ -777,7 +780,8 @@ index 00000000..cf120b58
 +- `bird` 的 `FP -2001/-2014`（查询 `iCloudDriveFileProviderManaged` 托管域，正常不存在）；
 +- `csops_audittoken` `errno 0x22`（`ERANGE`）：正常两步缓冲探测尺寸；
 +- `fcntl(fd, 0x5a)`：SQLite `F_OFD_SETLK`（返回 `0`）；
-+- `CloudDocs/account_session_open_error_info`、`corrupted_db_info`：早期（修复 `da98e799`/`1e09ad89` 前）留下的陈旧时间戳文件。
++- `CloudDocs/account_session_open_error_info`、`corrupted_db_info`：早期（修复 `da98e799`/`1e09ad89` 前）留下的陈旧时间戳文件；
++- `Apply-Host-DNS.command`、`556/set-timezone.sh`：修复 `99274182` / `1b2b0e49` 之前就被中止下载截断成 `0 B` 的陈旧文件（磁盘本身已空，非新下载回归）。
 +
 +---
 +
@@ -785,39 +789,53 @@ index 00000000..cf120b58
 +
 +1. **`EVFILT_MACHPORT` trailer 越界与 `kCore` 守护**：`kevent.cpp` 原硬编码 `got + 68`，应使用 `ipc::trailer_size(opts)` 并做边界检查；将 `nsurlsessiond` / `identityservicesd` 加入 `kCore`（`9ab8a0c0`）。
 +2. **`pthread_create` interpose 坑**：不能修改调用方的 `const pthread_attr_t *`，也不能对 Darwin 浅拷贝的 `pthread_attr_t` 调 `pthread_attr_destroy`（`4f2e2509`）。
-+3. **诊断日志共享上限吞掉关键栈**：`appstore_diag.log` 共享 128 条上限，高频噪音会导致 `bird4355` 等关键调用栈被吞；已为 `bird4355`（3 条）/ `birdsql12`（2 条）独立配额（`4f2e2509`）。
++3. **诊断日志分流遗漏**：新增 `itunescloudd` / Find My 诊断时，`a69096b8` 漏加 `rw_store_should_tee_appstore_diag()` 导致 `appstore_diag.log` 无输出；`1b2b0e49` 补齐，且 `d5c739f4` 在 `fm_nsurl` 改用零 PII 限频 `rw_log()` 绕过 `rw_gsa_diag_append()` 的提前返回。早期共享 128 条上限曾吞掉 `bird4355` 栈（`4f2e2509` 已加独立配额；临时 `bird4355`/`birdsql12` 回溯现已清理）。
 +4. **`inject_store26.m` 编译环境与 CI**：该文件依赖 `-fobjc-arc` 与 iOS SDK，仅在 macOS Xcode runner 编译，推送前需格外人工核对前向声明、符号、格式串与头文件。GitHub macOS Xcode 27.2 runner 的 `actool` 偶发 `AssetCatalogAgent` `nil` 崩溃（与代码无关，见 `50524057049`）。
 +5. **`nw_release` 在 `-fobjc-arc` 下可能未导出**：用 `dlsym(RTLD_DEFAULT, "nw_release")` 失败时需回退到 `os_release` / `objc_release`，否则会静默跳过 `nw_path` 探测（`a9925f21`）。
-+6. **`tools/fwprep` 已知单测差异**：`tools/fwprep/data_test.go` 存在历史参数数量不匹配；`tests/host/xattrtest.cpp` 有既有的 `O_SYMLINK` 差异；Linux 容器内 `clang++ -fsanitize=address,undefined` 缺 `libclang_rt.asan`，运行 `storetest` 请改用 `g++ -fsanitize=address,undefined`。
++6. **`tools/fwprep` 与宿主测试已知差异**：`tools/fwprep/data_test.go` 存在历史 `prepareData` 参数数量不匹配（`./with-apfs.sh build` 正常）；x86_64 上 `./with-apfs.sh vet` 需传 `.` 而非手列 arm64-only 文件；`tests/host/xattrtest.cpp` 有既有的 `O_SYMLINK` 差异；Linux 容器内 `clang++ -fsanitize=address,undefined` 缺 `libclang_rt.asan`，运行 `storetest` 请改用 `g++ -fsanitize=address,undefined`。
 +7. **Android / toybox 与 Windows PowerShell 坑**：
 +   - toybox `grep` 不支持 `a\|b`，需用 `grep -E 'a|b'`（日志加 `-a`）；toybox `find` 不支持 `-ls`，`getfattr` 不支持 `-e`，`dd` 需把 `2>/dev/null` 放进 `sh -c`。
++   - 裸 `adb shell run-as ... 'a b' 'c|d'` 会被剥掉内层单引号，需外层套双引号：`adb shell "run-as dev.idroid.panel ... 'inner'"`。
 +   - PowerShell 下 `cmd /c` 不会正确转义单引号 `'...'`，拉取含空格路径的二进制文件建议用 Python `subprocess.run`；`python3.bat` 拒绝多行 `-c`，需写 `.py` 文件执行。
-+   - PowerShell 不要把 `Select-String -Context` 的输出直接再管道进 `Select-String -NotMatch`（会丢失匹配上下文格式）。
-+   - `files/ikernel.args` 按行读取 `argv`，标志与值必须分行写，测完务必 `rm -f files/ikernel.args` 恢复性能。
-+   - app 用户扫全 `/proc` 很慢（约 8 秒），始终先用 `ps -o pid= -u $(id -u)` 过滤。
++   - PowerShell 不要把 `Select-String -Context` 的输出直接再管道进 `Select-String -NotMatch`（会丢失匹配上下文格式）；粘贴脚本块时 `'@` 与 `[IO.File]::WriteAllText` 需分开放置以免丢换行。
++   - `files/ikernel.args` 按行读取 `argv`，标志与值必须分行写，测完务必 `rm -f files/ikernel.args` 恢复性能；`Set-Content -Encoding UTF8` 会写入 UTF-8 BOM（`ef bb bf`），导致 `ikernel` 报 `cannot load /--log: errno 2`，统一改用 `[IO.File]::WriteAllText(..., [Text.UTF8Encoding]::new($false))`（纯 LF）+ `adb push` + `run-as cp` 并用 `xxd` 确认首字节为 `2d2d`。
++   - app 用户扫全 `/proc` 很慢（约 8 秒），始终先用 `ps -o pid= -u $(id -u)` 过滤；查 guest 进程名用 `ps -A -o PID,COMM`（普通 `ps -A` 只显示 `libikernel.so`）。
 +
 +---
 +
-+## 七、当前待验证与收尾事项
++## 七、当前已知边界与后续规划
 +
-+1. **验证 `a9925f21` 实机效果**：装包后在 Files 点击 `Apply-Host-DNS.command` / `327F750F-...jpeg`，确认下载成功、文件非零、`SF_DATALESS` 清除且可正常预览。
-+2. **验证实时推送唤醒**：对旧设备 rootfs 重新执行 `fwprep` 裁剪 `launchd.plist`（携带 `LaunchEvents`），确认 APNs 到达后 Drive 可自动唤醒；若仍卡住，再排查 `cloudd` 的 `PDS -202 / cd:-400` 与内核未实现的 `EVFILT_VNODE (-4)`。
-+3. **清理临时诊断日志**：下载与同步验证通过后，移除 `kernel/ipc.cpp` 中的 `fp_ql_logs`、`kernel/bsd_fs.cpp` 中的 `wharf kTrap` 日志、以及 `guest/store/inject_store26.m` 中的 `bird4355` / `birdsql12` 回溯日志。
++1. **已验证完成项**：
++   - App Store 登录 / 2FA / 条款 / 双弹密码框 / 图标横幅、FairPlay 自动解密、APNs 独立推送（`loaded standalone P12 identity`）、iCloud Photos 同步、iCloud Drive 占位符同步及新文件下载与在“文件”中打开均已实机验证通过。
++   - 临时诊断日志已清理：`kernel/ipc.cpp`（`fp_ql_logs`）、`kernel/bsd_fs.cpp`（`wharf` / `cas_flags` / `setattr` / `decmpfs set` 成功日志，保留失败专用 `fail_log`）及 `guest/store/inject_store26.m`（`bird4355` / `birdsql12` 回溯）。
++2. **长期根治（内核/系统层统一修复异步可达性通知，避免逐个守护进程打补丁）**：
++   - **背景**：`Files`/`bird`（`BRCSystemResourcesManager`）与“设置”（`AKNetworkObserver`）都表现为“同步查询 `SCNetworkReachabilityGetFlags(0.0.0.0)` 返回 `sc=1/0x2` 可达、`cloudd` 也能正常联网，但守护进程内部 `_isNetworkReachable` 却一直停在 `0`”。根因是 `ikernel` 缺少异步网络状态变更事件通道：
++     - `PF_ROUTE`（`kernel/bsd_net.cpp` `open_route_socket`）仅是连向自身的 `AF_UNIX` 应答队列，不会下发真实 `RTM_ADD` / `RTM_NEWADDR` 事件；
++     - `PF_SYSTEM`（`kernel/bsd_net.cpp:2566`）注释已注明 `configd needs an event socket even when no events arrive`，`configd` / `SCDynamicStore` 拿不到真实网络切换通知；
++     - `necp` 仅实现了 `B_necp_open` / `B_necp_client_action` 的部分子命令（其余 `ENOTSUP`，未接 `necp_session_*`）；
++     - 守护进程启动早期若早于 `network-v4` / `network-dns.lock` 就绪，或依赖 `nw_path` / `configd` 异步回调更新状态，就会永久卡在 `0`（例如 `bird` 在 `addReachabilityObserver:` 时读原始 ivar `+0x30 = 0` 并回调 `networkReachabilityChanged:NO` 取消已入队下载）；同时 `rw_probe_os_reachable` 中 `nw_path_evaluator_create_for_endpoint(NULL, NULL)` 在 `bird` 返回 `nw=-1` 也需一并核查。
++   - **后续方向**：顺着 `BRCSystemResourcesManager` / `BRReachabilityMonitor` 实际监听的 API（`SCNetworkReachability`、`SCDynamicStore`、`NWPathMonitor`、`necp`）核对缺失的状态查询与事件投递，在 `ikernel` / `configd` 侧补齐初始可达性状态与路由变更事件推送，后续逐步收敛并移除针对单个守护进程（`bird`、`Preferences` 等）的可达性 hook。
++3. **其余未闭环边界（按模块记录，供后续迭代）**：
++   - **iCloud Drive “移除下载”（`evictItem`）**：完整落盘的 `885,039 B` JPEG 已可见“移除下载”菜单，但触发后仍未完成逐出。最新 `appstore_diag.log` 中 `fileproviderd` 报 `NSFileProviderErrorDomain:-2014/-2001`、`NSCocoaErrorDomain:4099`、`NSCocoaErrorDomain:3328`（`NSFeatureUnsupportedError`，后续排查重点）及 `NSPOSIXErrorDomain:20`（`libfssync.VFSFileError:1`）；两个早期已变 `0 B` 的旧文件（`Apply-Host-DNS.command`、`556/set-timezone.sh`）系历史中止残留。
++   - **Music（`Music` + `itunescloudd`）**：`com.apple.itunescloudd` 已在 `p1-2-v36` 恢复，`Music` 与 `itunescloudd` 均已挂载 `media store hooks (9)`、`reverse push disabled (2)` 与 `mescal:9`（实机验证 `sapd` 签出 `47 -> 501 B` / `20 -> 501 B`）。仍剩：`[FPPC] prewarmSAP`（`ICError -7500`，走 `iTunesCloud` 自有 `ICFPSAPContext` 而非 `AMSMescal`/`SSVFairPlaySAPSession`）、`SonicKit.FairPlay.Error.failedToObtainHardwareInfo (2)`（Android 无 `fairplayd` 结构边界）、`itunescloudd` `Received invalid token response` → `ICError -7402/-7901`（缺 `X-Token`/`kbsync` 注入）、storefront 差异（`itunescloudd` `sf=143463-45,29` vs `Music` `sf=143463-45,13`），以及 `ServerObjectDatabases` / `PlaybackEventStreams` 父目录缺失（`errno 2`）。
++   - **Find My（`FindMy` + `findmydeviced` + `findmylocated` + `searchpartyd`）**：`findmydeviced` 已命中 `fm_nsurl`（`aniOk=1 applied=1`，20 次）并在 `p113-fmip.icloud.com` 取得 `HTTP 200`（Activation Lock `FMDRequestIdentityV5` 返回预期的 `-42899/-45017` AbsinthV3/ADI 边界）；`findmylocated` 虽然已挂载 hooks（`kc:4,aa:10,ak_apc:15,ak_req:5`），但未触发 `fm_nsurl`，`p113-fmfmobile.icloud.com:443/fmipservice/fmpeopleservice/initClient` 仍返回 `401`；`searchpartyd` 的 `postMetrics` 返回 `401`；AirTag / BLE 离线查找受硬件边界限制。
++   - **Watch（`Bridge`）**：无 BLE 链路，已在 `tools/fwprep/launchd.go` 按预期禁用。
++   - **APNs 唤醒追踪**：`p1-2-v36` 已保留 `LaunchEvents`，后续若出现推送后未及时唤醒，再继续排查 `cloudd` 的 `PDS -202 / cd:-400` 与未实现的 `EVFILT_VNODE (-4)`。
 diff --git a/docs/icloud-appstore-progress.md b/docs/icloud-appstore-progress.md
 new file mode 100644
-index 00000000..09d0a440
+index 00000000..473a2e20
 --- /dev/null
 +++ b/docs/icloud-appstore-progress.md
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,193 @@
 +# iCloud（文件）与 App Store 排查进度与问题梳理
 +
-+日期：2026-12-19
++日期：2026-12-20
 +
-+分支：`feat/icloud-appstore-port`（基准 `upstream/main` `4dd8a9ad`，最新 `a9925f21`）
++分支：`feat/icloud-appstore-port`（基准 `upstream/main` `4dd8a9ad`，代码提交至 `d5c739f4` 并完成临时诊断日志清理）
 +
 +> 最新踩坑汇总见 [icloud-appstore-pitfalls.md](icloud-appstore-pitfalls.md)，独立 APNs 证书签发与导入见 [apns-setup.md](apns-setup.md)，FairPlay 凭证中继见 [fairplay-credential-relay.md](fairplay-credential-relay.md)。
 +
-+## 零、2026-12-19 最新验证状态
++## 零、2026-12-20 最新验证状态
 +
 +| 模块 | 状态 | 关键提交 / 备注 |
 +| --- | --- | --- |
@@ -825,11 +843,16 @@ index 00000000..09d0a440
 +| App Store 列表图标 / 横幅（`.heic`） | ✅ 已验证 | `06a72a0f`、`9ab8a0c0` |
 +| App Store 取得应用双弹密码框 | ✅ 已实机验证 | `fd8a6989`、`4b996305`、`fd0be723`（`ri=0` HTTP 500/502/504 诱饵与瞬时 SAP 重试） |
 +| FairPlay 应用自动解密 | ✅ 已验证（需一次性导出 `.cred`） | `5e55082f`、`c9b031c0` |
-+| APNs 独立推送（`apsd`） | ✅ 已连通 | `26-courier2.push.apple.com:5223` `status: 1`；见 [apns-setup.md](apns-setup.md) |
++| APNs 独立推送（`apsd`） | ✅ 已连通并实机确认 | `26-courier2.push.apple.com:5223` `status: 1`；`d5c739f4` 日志确认加载独立 P12（`p12_bytes=1693 cert_bytes=674`）；见 [apns-setup.md](apns-setup.md) |
 +| iCloud Photos 同步（`cloudphotod` / `dasd` / `assetsd`） | ✅ 已验证 | `d223a8e5`、`66aa4872` |
 +| iCloud Drive 占位符同步（文件夹 + 文件） | ✅ 已实机验证 | `da98e799`、`1e09ad89`、`a479b8d8`、`9ab8a0c0`、`4f2e2509`（`wharf/propagate` 与 `wharf/delete` 清空） |
-+| iCloud Drive 文件内容下载（`bird` `4355` → `-1004`） | 🔄 修复已推送待实机验证 | `a9925f21`（hook `BRCSystemResourcesManager.isNetworkReachable` 实时探测 `SCNetworkReachability` + `nw_path`） |
-+| 实时推送唤醒（`LaunchEvents`） | 🔄 已提交待重跑 `fwprep` 验证 | `4f2e2509`（旧设备 rootfs 需重裁剪 `launchd.plist`） |
++| iCloud Drive 文件内容下载与打开 | ✅ 已实机验证 | `a9925f21`+`ae2677a4`（清 `4355`）、`99274182`（清 `3003`）、`7ea642e3`+`1b2b0e49`（隐藏并清除残留 `decmpfs`）、`d5c739f4`（`_IOWR` 与原子 `set_dataless_cmpfs_attrs`）；完整 `885,039 B` JPEG 可在 Files 正常打开 |
++| 实时推送唤醒（`LaunchEvents` / `itunescloudd`） | ✅ 规则已生效 | `a69096b8` 将 `launchdPruneVersion` 升至 `p1-2-v36`，实机确认 `com.apple.itunescloudd` 已恢复进 `launchd.plist` |
++| iCloud Drive 移除下载（`evictItem`） | ⚠️ 暂未闭环 | 完整文件可见“移除下载”菜单但未逐出；`fileproviderd` 见 `-2014/-2001`、`4099`、`3328`（`NSFeatureUnsupportedError`）、`VFSFileError:1`；早期 `0 B` 旧文件为历史中止残留 |
++| Music（`Music` + `itunescloudd`） | ⚠️ 部分打通 | `media store hooks`、`reverse push` 关闭与 `mescal:9`（`sapd` `47->501 B` / `20->501 B`）已验证；剩余 `ICFPSAPContext` `-7500`、`SonicKit` 硬件 FairPlay、`-7402/-7901`、`sf` `,29` vs `,13` 与缺失 DB 目录 |
++| Find My（`FindMy` 系列守护进程） | ⚠️ 部分打通 | `findmydeviced` 已命中 `fm_nsurl`（`HTTP 200`，Activation Lock `-42899/-45017` 为结构边界）；`findmylocated` 未触发 `fm_nsurl` 且 `initClient` 仍 `401`；`searchpartyd` `postMetrics: 401` |
++| Watch（`Bridge`） | ⛔ 按预期禁用 | 无 BLE 链路（`tools/fwprep/launchd.go`） |
++| 临时诊断日志清理 | ✅ 已完成 | 移除 `fp_ql_logs`、`wharf`/`cas_flags`/`setattr`/`decmpfs` 成功日志及 `bird4355`/`birdsql12` 回溯（保留失败专用 `fail_log`） |
 +
 +---
 +
@@ -2369,7 +2392,7 @@ index 00000000..f19e6394
 +#endif /* IDROID_STORE_FISHHOOK_H */
 diff --git a/guest/store/idroid-inject.conf b/guest/store/idroid-inject.conf
 new file mode 100644
-index 00000000..47b0dd7a
+index 00000000..6b546e41
 --- /dev/null
 +++ b/guest/store/idroid-inject.conf
 @@ -0,0 +1,14 @@
@@ -2377,10 +2400,10 @@ index 00000000..47b0dd7a
 +# Format: proc1,proc2,...=/path/to/dylib[:/path/to/other.dylib]
 +
 +# iCloud, AuthKit, Keychain, CloudKit, and APNs
-+akd,accountsd,appleaccountd,Preferences,AuthKitUIService,ind,familycircled,cdpd,cloudd,bird,ckdiscretionaryd,cloudphotod,photolibraryd,dataaccessd,calaccessd,com.apple.sbd,ProtectedCloudKeySyncing,apsd=/usr/libexec/libidroid_store.dylib
++akd,accountsd,appleaccountd,Preferences,AuthKitUIService,ind,familycircled,cdpd,cloudd,bird,ckdiscretionaryd,cloudphotod,photolibraryd,dataaccessd,calaccessd,com.apple.sbd,ProtectedCloudKeySyncing,apsd,findmydeviced,findmylocated,searchpartyd=/usr/libexec/libidroid_store.dylib
 +
 +# App Store, FairPlay, MobileInstallation, and Activation
-+AppStore,appstored,amsaccountsd,amsengagementd,AMSUIAuthenticationViewService,AMSEngagementViewService,StoreKitUIService,StoreKitUISceneService,storekitd,itunesstored,jetpackassetd,installd,installcoordinationd,passd,mobileactivationd,absd=/usr/libexec/libidroid_store.dylib
++AppStore,appstored,amsaccountsd,amsengagementd,AMSUIAuthenticationViewService,AMSEngagementViewService,StoreKitUIService,StoreKitUISceneService,storekitd,itunesstored,itunescloudd,Music,jetpackassetd,installd,installcoordinationd,passd,mobileactivationd,absd=/usr/libexec/libidroid_store.dylib
 +
 +# FileProvider / Files crash diagnostics (+ keychain compat for iCloudDriveFileProvider)
 +fileproviderd,LocalStorageFileProvider,com.apple.DocumentManager.Service,Files,iCloudDriveFileProvider,com.apple.CloudDocs.iCloudDriveFileProvider=/usr/libexec/libidroid_store.dylib
@@ -2389,10 +2412,10 @@ index 00000000..47b0dd7a
 +dasd,assetsd=/usr/libexec/libidroid_store.dylib
 diff --git a/guest/store/inject_store26.m b/guest/store/inject_store26.m
 new file mode 100644
-index 00000000..5aa1c187
+index 00000000..84724ff1
 --- /dev/null
 +++ b/guest/store/inject_store26.m
-@@ -0,0 +1,24246 @@
+@@ -0,0 +1,24824 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +/*
 + * inject_store26.m -- NX789J iOS 26.6.2 (23G90) Media Services / Weather / Store compatibility dylib.
@@ -2502,6 +2525,7 @@ index 00000000..5aa1c187
 +static bool g_is_preferences = false;
 +static bool g_is_passd = false;
 +static bool g_is_itunescloudd = false;
++static bool g_is_music = false;
 +static bool g_is_fp_guard_only = false;
 +static bool g_is_akd = false;
 +static bool g_is_mad = false;
@@ -4166,6 +4190,7 @@ index 00000000..5aa1c187
 +{
 +	static const char *const k_procs[] = {
 +		"itunescloudd",
++		"Music",
 +		"amsondevicestoraged",
 +		"adprivacyd",
 +		"promotedcontentd",
@@ -4903,6 +4928,9 @@ index 00000000..5aa1c187
 +	       strcmp(proc, "calaccessd") == 0 ||
 +	       strcmp(proc, "com.apple.sbd") == 0 ||
 +	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
++	       strcmp(proc, "findmydeviced") == 0 ||
++	       strcmp(proc, "findmylocated") == 0 ||
++	       strcmp(proc, "searchpartyd") == 0 ||
 +	       strcmp(proc, "iCloudDriveFileProvider") == 0 ||
 +	       strcmp(proc, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0;
 +}
@@ -5427,7 +5455,10 @@ index 00000000..5aa1c187
 +	       strcmp(proc, "ind") == 0 ||
 +	       strcmp(proc, "familycircled") == 0 ||
 +	       strcmp(proc, "cloudd") == 0 ||
-+	       strcmp(proc, "com.apple.sbd") == 0;
++	       strcmp(proc, "com.apple.sbd") == 0 ||
++	       strcmp(proc, "findmydeviced") == 0 ||
++	       strcmp(proc, "findmylocated") == 0 ||
++	       strcmp(proc, "searchpartyd") == 0;
 +}
 +
 +/*
@@ -6082,7 +6113,12 @@ index 00000000..5aa1c187
 +	    strcmp(g_proc, "amsaccountsd") == 0 ||
 +	    strcmp(g_proc, "amsengagementd") == 0 ||
 +	    strcmp(g_proc, "storekitd") == 0 ||
-+	    strcmp(g_proc, "itunesstored") == 0;
++	    strcmp(g_proc, "itunesstored") == 0 ||
++	    g_is_itunescloudd ||
++	    g_is_music ||
++	    strcmp(g_proc, "findmydeviced") == 0 ||
++	    strcmp(g_proc, "findmylocated") == 0 ||
++	    strcmp(g_proc, "searchpartyd") == 0;
 +}
 +
 +static void
@@ -8783,7 +8819,8 @@ index 00000000..5aa1c187
 +			}
 +		}
 +	}
-+	if (!done_ssv && g_is_store_proc && objc_getClass("SSVFairPlaySAPSession") != Nil) {
++	if (!done_ssv && (g_is_store_proc || g_is_itunescloudd || g_is_music) &&
++	    objc_getClass("SSVFairPlaySAPSession") != Nil) {
 +		int cnt = 0;
 +		cnt += rw_hook_method("SSVFairPlaySAPSession", "signatureWithData:error:", false,
 +		    (IMP)hook_ssv_sig_err, (IMP *)&orig_ssv_sig_err) ? 1 : 0;
@@ -12471,8 +12508,6 @@ index 00000000..5aa1c187
 +static rw_nserror_init_fn_t orig_nserror_init = NULL;
 +static uint32_t g_nserror_diag_cnt = 0u;
 +static uint32_t g_cloudd_real_err_cnt = 0u;
-+static uint32_t g_bird_4355_bt_cnt = 0u;
-+static uint32_t g_bird_sql12_bt_cnt = 0u;
 +static uint32_t g_osstat_neg1_cnt = 0u;
 +static uint32_t g_osstat_neg10814_cnt = 0u;
 +static uint32_t g_osstat_neg10813_cnt = 0u;
@@ -12495,42 +12530,6 @@ index 00000000..5aa1c187
 +		return true;
 +	}
 +	return false;
-+}
-+
-+static void
-+rw_log_symbol_bt_for_diag(const char *tag, int max_frames)
-+{
-+	void *bt[16];
-+	if (max_frames > 16) {
-+		max_frames = 16;
-+	}
-+	int nframes = backtrace(bt, max_frames);
-+	for (int i = 1; i < nframes; i++) {
-+		if (bt[i] == NULL) {
-+			continue;
-+		}
-+		Dl_info di;
-+		if (dladdr(bt[i], &di) != 0 && di.dli_fname != NULL) {
-+			const char *b = strrchr(di.dli_fname, '/');
-+			b = b != NULL ? b + 1 : di.dli_fname;
-+			if (strcmp(b, "libidroid_store.dylib") == 0) {
-+				continue;
-+			}
-+			unsigned long off = (di.dli_fbase != NULL)
-+			    ? (unsigned long)((uintptr_t)bt[i] - (uintptr_t)di.dli_fbase) : 0UL;
-+			if (di.dli_sname != NULL && di.dli_sname[0] != '\0') {
-+				unsigned long soff = (di.dli_saddr != NULL)
-+				    ? (unsigned long)((uintptr_t)bt[i] - (uintptr_t)di.dli_saddr) : 0UL;
-+				rw_log("redwood_store[%s]: %s bt[%d]=%s+0x%lx (%s+0x%lx)\n",
-+				    g_proc, tag, i, b, off, di.dli_sname, soff);
-+			} else {
-+				rw_log("redwood_store[%s]: %s bt[%d]=%s+0x%lx\n",
-+				    g_proc, tag, i, b, off);
-+			}
-+		} else {
-+			rw_log("redwood_store[%s]: %s bt[%d]=%p\n", g_proc, tag, i, bt[i]);
-+		}
-+	}
 +}
 +
 +static void
@@ -12590,12 +12589,9 @@ index 00000000..5aa1c187
 +	bool is_bird = (strcmp(g_proc, "bird") == 0);
 +	bool cloudd_may_have_room = g_is_cloudd &&
 +	    __atomic_load_n(&g_cloudd_real_err_cnt, __ATOMIC_RELAXED) < 64u;
-+	bool bird_bt_may_have_room = is_bird &&
-+	    ((code == 4355 && __atomic_load_n(&g_bird_4355_bt_cnt, __ATOMIC_RELAXED) < 3u) ||
-+	     (code == 12 && __atomic_load_n(&g_bird_sql12_bt_cnt, __ATOMIC_RELAXED) < 2u));
 +	if (ret != nil && t_in_nserror_diag == 0 && domain != nil &&
 +	    (__atomic_load_n(&g_nserror_diag_cnt, __ATOMIC_RELAXED) < 128u ||
-+	     cloudd_may_have_room || bird_bt_may_have_room)) {
++	     cloudd_may_have_room)) {
 +		t_in_nserror_diag++;
 +		NSString *dom = [domain isKindOfClass:[NSString class]] ? (NSString *)domain : nil;
 +		const char *ds = dom != nil ? dom.UTF8String : NULL;
@@ -12654,19 +12650,10 @@ index 00000000..5aa1c187
 +				    (strcmp(ds, "NSPOSIXErrorDomain") == 0 && code != 2 && code != 17));
 +			}
 +		}
-+		bool emit_bird_4355_bt = false;
-+		bool emit_bird_sql12_bt = false;
 +		bool allow_emit = false;
 +		if (emit) {
-+			if (is_bird && ds != NULL && strcmp(ds, "NSCocoaErrorDomain") == 0 && code == 4355) {
-+				emit_bird_4355_bt = (__atomic_fetch_add(&g_bird_4355_bt_cnt, 1u, __ATOMIC_RELAXED) < 3u);
-+			} else if (is_bird && ds != NULL && strcmp(ds, "SqliteErrorDomain") == 0 && code == 12) {
-+				emit_bird_sql12_bt = (__atomic_fetch_add(&g_bird_sql12_bt_cnt, 1u, __ATOMIC_RELAXED) < 2u);
-+			}
 +			if (cloudd_real) {
 +				allow_emit = (__atomic_fetch_add(&g_cloudd_real_err_cnt, 1u, __ATOMIC_RELAXED) < 64u);
-+			} else if (emit_bird_4355_bt || emit_bird_sql12_bt) {
-+				allow_emit = true;
 +			} else {
 +				allow_emit = (__atomic_fetch_add(&g_nserror_diag_cnt, 1u, __ATOMIC_RELAXED) < 128u);
 +			}
@@ -12719,11 +12706,6 @@ index 00000000..5aa1c187
 +			}
 +			rw_log("redwood_store[%s]: NSError %s:%ld %.96s ui=[%s] p=%.120s dbg=%.240s%s%s%s %s\n",
 +			    g_proc, ds, (long)code, ls, ukeys, ps, dbgs, ext_loc, ls_loc, caller_loc, detail);
-+			if (emit_bird_4355_bt) {
-+				rw_log_symbol_bt_for_diag("bird4355", 14);
-+			} else if (emit_bird_sql12_bt) {
-+				rw_log_symbol_bt_for_diag("birdsql12", 10);
-+			}
 +		}
 +		t_in_nserror_diag--;
 +	}
@@ -12735,10 +12717,13 @@ index 00000000..5aa1c187
 +{
 +	static bool done_err = false;
 +	bool want = g_is_fp_diag_only || g_is_akd || g_is_preferences || g_is_appleaccountd ||
-+	    g_is_cloudd || g_is_cdpd || g_is_apsd ||
++	    g_is_cloudd || g_is_cdpd || g_is_apsd || g_is_itunescloudd || g_is_music ||
 +	    strcmp(g_proc, "bird") == 0 ||
 +	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
 +	    strcmp(g_proc, "com.apple.sbd") == 0 ||
++	    strcmp(g_proc, "findmydeviced") == 0 ||
++	    strcmp(g_proc, "findmylocated") == 0 ||
++	    strcmp(g_proc, "searchpartyd") == 0 ||
 +	    g_is_accountsd || g_is_appstore || g_is_appstored || g_is_ams_ui_proc ||
 +	    g_is_authkit_ui || strcmp(g_proc, "amsaccountsd") == 0 ||
 +	    strcmp(g_proc, "itunesstored") == 0;
@@ -12978,8 +12963,9 @@ index 00000000..5aa1c187
 +static NSInteger
 +hook_ams_reverse_push_enabled(id self, SEL _cmd)
 +{
-+	if (rw_ams_should_disable_reverse_push(g_is_store_proc)) {
-+		return (NSInteger)rw_ams_reverse_push_override(g_is_store_proc);
++	bool disable_rp = g_is_store_proc || g_is_itunescloudd || g_is_music;
++	if (rw_ams_should_disable_reverse_push(disable_rp)) {
++		return (NSInteger)rw_ams_reverse_push_override(disable_rp);
 +	}
 +	return orig_ams_reverse_push_enabled != NULL ? orig_ams_reverse_push_enabled(self, _cmd) : 0;
 +}
@@ -12989,7 +12975,8 @@ index 00000000..5aa1c187
 +static id
 +hook_ams_should_enable_rp(id self, SEL _cmd, id task)
 +{
-+	if (rw_ams_should_disable_reverse_push(g_is_store_proc)) {
++	bool disable_rp = g_is_store_proc || g_is_itunescloudd || g_is_music;
++	if (rw_ams_should_disable_reverse_push(disable_rp)) {
 +		Class promiseCls = objc_getClass("AMSPromise");
 +		Class boolCls = objc_getClass("AMSBoolean");
 +		if (promiseCls != Nil && boolCls != Nil) {
@@ -14476,6 +14463,100 @@ index 00000000..5aa1c187
 +				free(cl);
 +			}
 +		}
++	}
++}
++
++static void
++install_media_store_hooks(void)
++{
++	if (!g_is_itunescloudd && !g_is_music) {
++		return;
++	}
++	static bool done_ac_sf = false;
++	static bool done_bag_ds = false;
++	static bool done_bag_fixed = false;
++	static bool done_bag_active = false;
++	static bool done_rss_def = false;
++	static bool done_rss_enc = false;
++	static bool done_rp_def = false;
++	static bool done_rp_ph = false;
++
++	int ams_cnt = 0;
++	if (!done_ac_sf && objc_getClass("ACAccount") != Nil) {
++		int cnt = 0;
++		cnt += rw_hook_method("ACAccount", "ams_storefront", false,
++		    (IMP)hook_ams_storefront, (IMP *)&orig_ams_storefront) ? 1 : 0;
++		cnt += rw_hook_method("ACAccount", "ams_storefrontForMediaType:", false,
++		    (IMP)hook_ams_storefront_media, (IMP *)&orig_ams_storefront_media) ? 1 : 0;
++		cnt += rw_hook_method("ACAccount", "ams_setStorefront:", false,
++		    (IMP)hook_ams_set_storefront, (IMP *)&orig_ams_set_storefront) ? 1 : 0;
++		cnt += rw_hook_method("ACAccount", "ams_setStorefront:forMediaType:", false,
++		    (IMP)hook_ams_set_storefront_media, (IMP *)&orig_ams_set_storefront_media) ? 1 : 0;
++		if (cnt > 0) {
++			done_ac_sf = true;
++			ams_cnt += cnt;
++		}
++	}
++	if (!done_bag_ds && objc_getClass("AMSBagNetworkDataSource") != Nil) {
++		if (rw_hook_method("AMSBagNetworkDataSource", "cachedStorefront", false,
++		        (IMP)hook_cached_storefront, (IMP *)&orig_cached_storefront)) {
++			done_bag_ds = true;
++			ams_cnt += 1;
++		}
++	}
++	if (!done_bag_fixed && objc_getClass("AMSBagFixedAccountProvider") != Nil) {
++		if (rw_hook_method("AMSBagFixedAccountProvider", "bagStorefrontForAccountMediaType:", false,
++		        (IMP)hook_bag_storefront_fixed, (IMP *)&orig_bag_storefront_fixed)) {
++			done_bag_fixed = true;
++			ams_cnt += 1;
++		}
++	}
++	if (!done_bag_active && objc_getClass("AMSBagActiveAccountProvider") != Nil) {
++		if (rw_hook_method("AMSBagActiveAccountProvider", "bagStorefrontForAccountMediaType:", false,
++		        (IMP)hook_bag_storefront_active, (IMP *)&orig_bag_storefront_active)) {
++			done_bag_active = true;
++			ams_cnt += 1;
++		}
++	}
++	if (!done_rss_def && objc_getClass("AMSDefaults") != Nil) {
++		if (rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true,
++		        (IMP)hook_no_remote_signing, NULL)) {
++			done_rss_def = true;
++			ams_cnt += 1;
++		}
++	}
++	if (!done_rss_enc && objc_getClass("AMSURLRequestEncoder") != Nil) {
++		if (rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false,
++		        (IMP)hook_no_remote_signing, NULL)) {
++			done_rss_enc = true;
++			ams_cnt += 1;
++		}
++	}
++	if (ams_cnt > 0) {
++		rw_record_boot_hooks(RW_GRP_AMS, ams_cnt);
++		NSString *sf = rw_get_storefront();
++		rw_log("redwood_store[%s]: media store hooks armed (%d, sf=%s)\n",
++		    g_proc, ams_cnt, sf.UTF8String != NULL ? sf.UTF8String : DEFAULT_STOREFRONT);
++	}
++
++	int rp_cnt = 0;
++	if (!done_rp_def && objc_getClass("AMSDefaults") != Nil) {
++		if (rw_hook_method("AMSDefaults", "reversePushEnabled", true,
++		        (IMP)hook_ams_reverse_push_enabled, (IMP *)&orig_ams_reverse_push_enabled)) {
++			done_rp_def = true;
++			rp_cnt += 1;
++		}
++	}
++	if (!done_rp_ph && objc_getClass("AMSURLProtocolHandler") != Nil) {
++		if (rw_hook_method("AMSURLProtocolHandler", "shouldEnableReversePushForTask:", false,
++		        (IMP)hook_ams_should_enable_rp, (IMP *)&orig_ams_should_enable_rp)) {
++			done_rp_ph = true;
++			rp_cnt += 1;
++		}
++	}
++	if (rp_cnt > 0) {
++		rw_record_boot_hooks(RW_GRP_RP, rp_cnt);
++		rw_log("redwood_store[%s]: media reverse push disabled (%d)\n", g_proc, rp_cnt);
 +	}
 +}
 +
@@ -17484,15 +17565,15 @@ index 00000000..5aa1c187
 +
 +static uint32_t g_icloud_align_log_cnt = 0u;
 +
-+static void
++static bool
 +rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, const char *hook_name)
 +{
 +	if (mreq == nil) {
-+		return;
++		return false;
 +	}
 +	NSString *reqUrlStr = mreq.URL.absoluteString;
 +	if (reqUrlStr == nil || !rw_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
-+		return;
++		return false;
 +	}
 +	bool isIcloud = rw_url_is_icloud_host(reqUrlStr.UTF8String);
 +	NSString *gsaCi = nil;
@@ -17532,7 +17613,9 @@ index 00000000..5aa1c187
 +		if (!isIcloud || __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
 +			rw_gsa_diag_append(hook_name, reqUrlStr.UTF8String, NULL, 0, 1);
 +		}
++		return true;
 +	}
++	return false;
 +}
 +
 +/* NSMutableURLRequest (AuthKit) -ak_addAnisetteHeaders: injects paired MD/MD-M/RINFO/LU/SRL/Client-Info */
@@ -25616,7 +25699,13 @@ index 00000000..5aa1c187
 +		return;
 +	}
 +	if (g_is_fp_guard_only) {
-+		install_fp_guard_hooks();
++		if (g_is_itunescloudd || g_is_music) {
++			install_mescal_hooks();
++			install_media_store_hooks();
++			install_anisette_hooks();
++		} else {
++			install_fp_guard_hooks();
++		}
 +		pthread_mutex_unlock(&g_store_hook_lock);
 +		return;
 +	}
@@ -26062,8 +26151,85 @@ index 00000000..5aa1c187
 +}
 +
 +static BOOL (*orig_bird_is_net_reach)(id, SEL) = NULL;
++static void (*orig_bird_srm_add_obs)(id, SEL, id) = NULL;
++static void (*orig_bird_srm_set_reach)(id, SEL, BOOL) = NULL;
++static void (*orig_bird_srm_rm_did_change)(id, SEL, id, BOOL) = NULL;
++static void (*orig_bird_fpro_net_reach)(id, SEL, BOOL) = NULL;
++static BOOL (*orig_bird_brrm_net_reach)(id, SEL) = NULL;
 +static uint32_t g_bird_reach_log_cnt = 0u;
++static uint32_t g_bird_obs_log_cnt = 0u;
++static uint32_t g_bird_fpro_log_cnt = 0u;
++static volatile int g_bird_ivar_logged = 0;
 +static volatile int g_bird_reach_busy = 0;
++static volatile int g_bird_srm_done = 0;
++static volatile int g_bird_fpro_done = 0;
++static volatile int g_bird_brrm_done = 0;
++
++static bool
++rw_bird_hook_inst_nargs(const char *cls_name, const char *sel_name, unsigned int want_nargs,
++    IMP replacement, IMP *orig_out)
++{
++	Class cls = objc_getClass(cls_name);
++	if (cls == Nil) {
++		return false;
++	}
++	Method m = class_getInstanceMethod(cls, sel_registerName(sel_name));
++	if (m == NULL || method_getNumberOfArguments(m) != want_nargs) {
++		return false;
++	}
++	return rw_hook_method(cls_name, sel_name, false, replacement, orig_out);
++}
++
++static bool
++rw_bird_sync_srm_reach_ivar(id srm)
++{
++	if (srm == nil) {
++		return false;
++	}
++	Class cls = object_getClass(srm);
++	if (cls == Nil) {
++		return false;
++	}
++	unsigned int count = 0u;
++	Ivar *ivars = class_copyIvarList(cls, &count);
++	if (ivars == NULL) {
++		return false;
++	}
++	bool do_log = (__atomic_exchange_n(&g_bird_ivar_logged, 1, __ATOMIC_RELAXED) == 0);
++	bool updated = false;
++	uintptr_t base = (uintptr_t)(__bridge void *)srm;
++	for (unsigned int i = 0u; i < count; i++) {
++		const char *name = ivar_getName(ivars[i]);
++		const char *type = ivar_getTypeEncoding(ivars[i]);
++		ptrdiff_t off = ivar_getOffset(ivars[i]);
++		if (name == NULL || type == NULL) {
++			continue;
++		}
++		bool is_byte_bool = ((type[0] == 'B' || type[0] == 'c') && off > 0 && off < 4096);
++		if (do_log && (strstr(name, "Reach") != NULL || strstr(name, "reach") != NULL ||
++		        strstr(name, "Network") != NULL || strstr(name, "network") != NULL)) {
++			unsigned val = is_byte_bool
++			    ? (unsigned)__atomic_load_n((uint8_t *)(base + (size_t)off), __ATOMIC_RELAXED)
++			    : 0u;
++			rw_log("redwood_store[bird]: SRM ivar %s type=%s off=%#zx val=%u\n",
++			    name, type, (size_t)off, val);
++		}
++		if (is_byte_bool &&
++		    (strstr(name, "NetworkReachable") != NULL || strstr(name, "networkReachable") != NULL) &&
++		    strstr(name, "Cell") == NULL && strstr(name, "cell") == NULL &&
++		    strstr(name, "Observer") == NULL) {
++			uint8_t *slot = (uint8_t *)(base + (size_t)off);
++			uint8_t oldv = __atomic_exchange_n(slot, 1u, __ATOMIC_RELEASE);
++			updated = true;
++			if (oldv == 0u || do_log) {
++				rw_log("redwood_store[bird]: SRM ivar %s (off=%#zx) %u->1\n",
++				    name, (size_t)off, (unsigned)oldv);
++			}
++		}
++	}
++	free(ivars);
++	return updated;
++}
 +
 +static BOOL
 +hook_bird_is_network_reachable(id self, SEL _cmd)
@@ -26076,12 +26242,96 @@ index 00000000..5aa1c187
 +	int nw_st = -1;
 +	if (!r) {
 +		eff = rw_probe_os_reachable(&sc_flags, &sc_ok, &nw_st);
++		if (eff) {
++			(void)rw_bird_sync_srm_reach_ivar(self);
++		}
 +	}
 +	if (__atomic_fetch_add(&g_bird_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
 +		char caller[128] = "unknown";
 +		rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
 +		rw_log("redwood_store[bird]: BRCSystemResourcesManager.isNetworkReachable=%d->%d sc=%u/%#x nw=%d caller=%s\n",
 +		    r ? 1 : 0, eff ? 1 : 0, sc_ok, (unsigned)sc_flags, nw_st, caller);
++	}
++	return eff;
++}
++
++static void
++hook_bird_srm_add_obs(id self, SEL _cmd, id observer)
++{
++	bool synced = false;
++	BOOL reachable = rw_probe_os_reachable(NULL, NULL, NULL);
++	if (reachable) {
++		synced = rw_bird_sync_srm_reach_ivar(self);
++	}
++	if (__atomic_fetch_add(&g_bird_obs_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
++		rw_log("redwood_store[bird]: SRM.addReachabilityObserver reach=%d synced=%d\n",
++		    reachable ? 1 : 0, synced ? 1 : 0);
++	}
++	void (*orig)(id, SEL, id) = __atomic_load_n(&orig_bird_srm_add_obs, __ATOMIC_ACQUIRE);
++	if (orig != NULL) {
++		orig(self, _cmd, observer);
++	}
++}
++
++static void
++hook_bird_srm_set_reach(id self, SEL _cmd, BOOL reachable)
++{
++	BOOL eff = reachable;
++	if (!reachable && rw_probe_os_reachable(NULL, NULL, NULL)) {
++		eff = YES;
++	}
++	void (*orig)(id, SEL, BOOL) = __atomic_load_n(&orig_bird_srm_set_reach, __ATOMIC_ACQUIRE);
++	if (orig != NULL) {
++		orig(self, _cmd, eff);
++	}
++}
++
++static void
++hook_bird_srm_rm_did_change(id self, SEL _cmd, id monitor, BOOL reachable)
++{
++	BOOL eff = reachable;
++	if (!reachable && rw_probe_os_reachable(NULL, NULL, NULL)) {
++		eff = YES;
++	}
++	if (__atomic_fetch_add(&g_bird_obs_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
++		rw_log("redwood_store[bird]: SRM.reachabilityMonitor:didChange=%d->%d\n",
++		    reachable ? 1 : 0, eff ? 1 : 0);
++	}
++	void (*orig)(id, SEL, id, BOOL) = __atomic_load_n(&orig_bird_srm_rm_did_change, __ATOMIC_ACQUIRE);
++	if (orig != NULL) {
++		orig(self, _cmd, monitor, eff);
++	}
++}
++
++static void
++hook_bird_fpro_net_reach(id self, SEL _cmd, BOOL reachable)
++{
++	BOOL eff = reachable;
++	if (!reachable && rw_probe_os_reachable(NULL, NULL, NULL)) {
++		eff = YES;
++	}
++	if (__atomic_fetch_add(&g_bird_fpro_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
++		rw_log("redwood_store[bird]: FPRO.networkReachabilityChanged=%d->%d\n",
++		    reachable ? 1 : 0, eff ? 1 : 0);
++	}
++	void (*orig)(id, SEL, BOOL) = __atomic_load_n(&orig_bird_fpro_net_reach, __ATOMIC_ACQUIRE);
++	if (orig != NULL) {
++		orig(self, _cmd, eff);
++	}
++}
++
++static BOOL
++hook_bird_brrm_net_reach(id self, SEL _cmd)
++{
++	BOOL (*orig)(id, SEL) = __atomic_load_n(&orig_bird_brrm_net_reach, __ATOMIC_ACQUIRE);
++	BOOL r = orig != NULL ? orig(self, _cmd) : NO;
++	BOOL eff = r;
++	if (!r && rw_probe_os_reachable(NULL, NULL, NULL)) {
++		eff = YES;
++	}
++	if (__atomic_fetch_add(&g_bird_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
++		rw_log("redwood_store[bird]: BRReachabilityMonitor.isNetworkReachable=%d->%d\n",
++		    r ? 1 : 0, eff ? 1 : 0);
 +	}
 +	return eff;
 +}
@@ -26097,14 +26347,51 @@ index 00000000..5aa1c187
 +	        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 +		return;
 +	}
-+	if (__atomic_load_n(&g_bird_reach_done, __ATOMIC_ACQUIRE) == 0 &&
++	int total = 0;
++	if (__atomic_load_n(&g_bird_srm_done, __ATOMIC_ACQUIRE) == 0 &&
 +	    objc_getClass("BRCSystemResourcesManager") != Nil) {
-+		if (rw_hook_method("BRCSystemResourcesManager", "isNetworkReachable", false,
-+		        (IMP)hook_bird_is_network_reachable, (IMP *)&orig_bird_is_net_reach)) {
-+			__atomic_store_n(&g_bird_reach_done, 1, __ATOMIC_RELEASE);
-+			rw_record_boot_hooks(RW_GRP_AA, 1);
-+			rw_log("redwood_store[bird]: BRCSystemResourcesManager.isNetworkReachable hook armed\n");
++		int cnt = 0;
++		cnt += rw_bird_hook_inst_nargs("BRCSystemResourcesManager", "isNetworkReachable", 2u,
++		    (IMP)hook_bird_is_network_reachable, (IMP *)&orig_bird_is_net_reach) ? 1 : 0;
++		cnt += rw_bird_hook_inst_nargs("BRCSystemResourcesManager", "addReachabilityObserver:", 3u,
++		    (IMP)hook_bird_srm_add_obs, (IMP *)&orig_bird_srm_add_obs) ? 1 : 0;
++		cnt += rw_bird_hook_inst_nargs("BRCSystemResourcesManager", "_setNetworkReachable:", 3u,
++		    (IMP)hook_bird_srm_set_reach, (IMP *)&orig_bird_srm_set_reach) ? 1 : 0;
++		cnt += rw_bird_hook_inst_nargs("BRCSystemResourcesManager",
++		    "reachabilityMonitor:didChangeReachabilityStatusTo:", 4u,
++		    (IMP)hook_bird_srm_rm_did_change, (IMP *)&orig_bird_srm_rm_did_change) ? 1 : 0;
++		if (cnt > 0) {
++			__atomic_store_n(&g_bird_srm_done, 1, __ATOMIC_RELEASE);
++			total += cnt;
++			rw_log("redwood_store[bird]: BRCSystemResourcesManager reachability hooks armed (%d)\n", cnt);
 +		}
++	}
++	if (__atomic_load_n(&g_bird_fpro_done, __ATOMIC_ACQUIRE) == 0 &&
++	    objc_getClass("BRCFileProvidingRequestOperation") != Nil) {
++		if (rw_bird_hook_inst_nargs("BRCFileProvidingRequestOperation",
++		        "networkReachabilityChanged:", 3u,
++		        (IMP)hook_bird_fpro_net_reach, (IMP *)&orig_bird_fpro_net_reach)) {
++			__atomic_store_n(&g_bird_fpro_done, 1, __ATOMIC_RELEASE);
++			total += 1;
++			rw_log("redwood_store[bird]: FPRO.networkReachabilityChanged hook armed\n");
++		}
++	}
++	if (__atomic_load_n(&g_bird_brrm_done, __ATOMIC_ACQUIRE) == 0 &&
++	    objc_getClass("BRReachabilityMonitor") != Nil) {
++		if (rw_bird_hook_inst_nargs("BRReachabilityMonitor", "isNetworkReachable", 2u,
++		        (IMP)hook_bird_brrm_net_reach, (IMP *)&orig_bird_brrm_net_reach)) {
++			__atomic_store_n(&g_bird_brrm_done, 1, __ATOMIC_RELEASE);
++			total += 1;
++			rw_log("redwood_store[bird]: BRReachabilityMonitor.isNetworkReachable hook armed\n");
++		}
++	}
++	if (total > 0) {
++		rw_record_boot_hooks(RW_GRP_AA, total);
++	}
++	if (__atomic_load_n(&g_bird_srm_done, __ATOMIC_ACQUIRE) != 0 &&
++	    __atomic_load_n(&g_bird_fpro_done, __ATOMIC_ACQUIRE) != 0 &&
++	    __atomic_load_n(&g_bird_brrm_done, __ATOMIC_ACQUIRE) != 0) {
++		__atomic_store_n(&g_bird_reach_done, 1, __ATOMIC_RELEASE);
 +	}
 +	__atomic_store_n(&g_bird_reach_busy, 0, __ATOMIC_RELEASE);
 +}
@@ -26376,6 +26663,340 @@ index 00000000..5aa1c187
 +	}
 +}
 +
++static _Thread_local int t_in_sbd_fm_align = 0;
++static uint32_t g_sbd_fm_diag_cnt = 0u;
++
++static const char *
++rw_diag_ci_kind(NSString *ci)
++{
++	if (ci == nil || ci.length == 0u) {
++		return "none";
++	}
++	if ([ci hasPrefix:@"<iPhone"]) {
++		return "iPhone";
++	}
++	if ([ci hasPrefix:@"<Mac"]) {
++		return "Mac";
++	}
++	return "other";
++}
++
++static NSURLRequest *
++rw_align_sbd_fm_req(NSURLRequest *req, bool is_findmy, const char *alignTag,
++    const char *selName, const char *clsName)
++{
++	if (![req isKindOfClass:[NSURLRequest class]]) {
++		return req;
++	}
++	NSString *urlStr = req.URL.absoluteString;
++	const char *urlCStr = (urlStr != nil) ? urlStr.UTF8String : NULL;
++	if (urlCStr == NULL || !rw_url_is_icloud_host(urlCStr)) {
++		return req;
++	}
++	NSMutableURLRequest *mreq = [req isKindOfClass:[NSMutableURLRequest class]]
++	    ? (NSMutableURLRequest *)req : [req mutableCopy];
++	if (mreq == nil) {
++		return req;
++	}
++	int hadAuth = ([mreq valueForHTTPHeaderField:@"Authorization"].length > 0u) ? 1 : 0;
++	int hadMD = ([mreq valueForHTTPHeaderField:@"X-Apple-I-MD"].length > 0u) ? 1 : 0;
++	const char *ciKind = rw_diag_ci_kind([mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"]);
++	int hadSetupProxy = ([mreq valueForHTTPHeaderField:@"X-APPLE-SETUP-PROXY-REQUEST"].length > 0u) ? 1 : 0;
++
++	NSDictionary *hdrs = nil;
++	int aniOk = 0;
++	if (is_findmy) {
++		hdrs = rw_fetch_anisette_headers_ex(true);
++		if (hdrs != nil) {
++			static NSString *const kFmAniKeys[] = {
++				@"X-Apple-I-MD",
++				@"X-Apple-I-MD-M",
++				@"X-Apple-I-MD-RINFO",
++				@"X-Apple-I-MD-LU",
++				@"X-Apple-I-SRL-NO",
++				@"X-Apple-I-Client-Time",
++				@"X-Apple-I-TimeZone",
++				@"X-Apple-Locale",
++			};
++			for (size_t i = 0u; i < sizeof(kFmAniKeys) / sizeof(kFmAniKeys[0]); i++) {
++				id v = hdrs[kFmAniKeys[i]];
++				if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0u) {
++					[mreq setValue:(NSString *)v forHTTPHeaderField:kFmAniKeys[i]];
++				}
++			}
++			id mdObj = hdrs[@"X-Apple-I-MD"];
++			if ([mdObj isKindOfClass:[NSString class]] && [(NSString *)mdObj length] > 0u) {
++				aniOk = 1;
++			}
++		}
++	}
++	bool applied = rw_apply_gsa_identity_to_mreq(mreq, hdrs, alignTag);
++	if (__atomic_fetch_add(&g_sbd_fm_diag_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
++		char safePath[104];
++		rw_gsa_format_safe_path(urlCStr, safePath, sizeof(safePath));
++		rw_log("redwood_store[%s]: %s sel=%s cls=%s path=%s hadAuth=%d hadMD=%d ci=%s setupProxy=%d aniOk=%d applied=%d\n",
++		    g_proc,
++		    alignTag != NULL ? alignTag : "fm_nsurl",
++		    selName != NULL ? selName : "?",
++		    clsName != NULL ? clsName : "?",
++		    safePath[0] != '\0' ? safePath : "other",
++		    hadAuth, hadMD, ciKind, hadSetupProxy, aniOk, applied ? 1 : 0);
++	}
++	return mreq;
++}
++
++static bool
++rw_nsurl_local_overrides(Class baseCls, Class localCls, SEL sel)
++{
++	if (baseCls == Nil || localCls == Nil || localCls == baseCls) {
++		return false;
++	}
++	Method baseM = class_getInstanceMethod(baseCls, sel);
++	Method localM = class_getInstanceMethod(localCls, sel);
++	return localM != NULL && localM != baseM;
++}
++
++static void
++rw_install_sbd_fm_nsurl_hooks(bool is_findmy, const char *alignTag)
++{
++	static bool s_done = false;
++	if (s_done) {
++		return;
++	}
++	Class baseCls = objc_getClass("NSURLSession");
++	if (baseCls == Nil) {
++		return;
++	}
++	s_done = true;
++	Class localCls = objc_getClass("__NSURLSessionLocal");
++
++	static id (*orig_base_dt)(id, SEL, NSURLRequest *) = NULL;
++	static id (*orig_base_dt_cb)(id, SEL, NSURLRequest *, id) = NULL;
++	static id (*orig_base_ut_data)(id, SEL, NSURLRequest *, NSData *) = NULL;
++	static id (*orig_base_ut_data_cb)(id, SEL, NSURLRequest *, NSData *, id) = NULL;
++	static id (*orig_base_ut_stream)(id, SEL, NSURLRequest *) = NULL;
++	static id (*orig_base_dl)(id, SEL, NSURLRequest *) = NULL;
++	static id (*orig_base_dl_cb)(id, SEL, NSURLRequest *, id) = NULL;
++
++	static id (*orig_loc_dt)(id, SEL, NSURLRequest *) = NULL;
++	static id (*orig_loc_dt_cb)(id, SEL, NSURLRequest *, id) = NULL;
++	static id (*orig_loc_ut_data)(id, SEL, NSURLRequest *, NSData *) = NULL;
++	static id (*orig_loc_ut_data_cb)(id, SEL, NSURLRequest *, NSData *, id) = NULL;
++	static id (*orig_loc_ut_stream)(id, SEL, NSURLRequest *) = NULL;
++	static id (*orig_loc_dl)(id, SEL, NSURLRequest *) = NULL;
++	static id (*orig_loc_dl_cb)(id, SEL, NSURLRequest *, id) = NULL;
++
++	bool fm = is_findmy;
++	const char *tag = alignTag;
++	int scnt = 0;
++
++	bool ov_dt = rw_nsurl_local_overrides(baseCls, localCls, @selector(dataTaskWithRequest:));
++	bool ov_dt_cb = rw_nsurl_local_overrides(baseCls, localCls, @selector(dataTaskWithRequest:completionHandler:));
++	bool ov_ut_data = rw_nsurl_local_overrides(baseCls, localCls, @selector(uploadTaskWithRequest:fromData:));
++	bool ov_ut_data_cb = rw_nsurl_local_overrides(baseCls, localCls, @selector(uploadTaskWithRequest:fromData:completionHandler:));
++	bool ov_ut_stream = rw_nsurl_local_overrides(baseCls, localCls, @selector(uploadTaskWithStreamedRequest:));
++	bool ov_dl = rw_nsurl_local_overrides(baseCls, localCls, @selector(downloadTaskWithRequest:));
++	bool ov_dl_cb = rw_nsurl_local_overrides(baseCls, localCls, @selector(downloadTaskWithRequest:completionHandler:));
++
++	/* 1. dataTaskWithRequest: */
++	scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:", false,
++	    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
++		id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_base_dt, __ATOMIC_ACQUIRE);
++		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++			return orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:), req) : nil;
++		}
++		t_in_sbd_fm_align++;
++		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "dataTaskWithRequest:", object_getClassName(self));
++		id res = orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:), aligned) : nil;
++		t_in_sbd_fm_align--;
++		return res;
++	    }), (IMP *)&orig_base_dt) ? 1 : 0;
++	if (ov_dt) {
++		scnt += rw_hook_method("__NSURLSessionLocal", "dataTaskWithRequest:", false,
++		    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
++			id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_loc_dt, __ATOMIC_ACQUIRE);
++			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++				return orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:), req) : nil;
++			}
++			t_in_sbd_fm_align++;
++			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "dataTaskWithRequest:", object_getClassName(self));
++			id res = orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:), aligned) : nil;
++			t_in_sbd_fm_align--;
++			return res;
++		    }), (IMP *)&orig_loc_dt) ? 1 : 0;
++	}
++
++	/* 2. dataTaskWithRequest:completionHandler: */
++	scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:", false,
++	    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
++		id (*orig_fn)(id, SEL, NSURLRequest *, id) = __atomic_load_n(&orig_base_dt_cb, __ATOMIC_ACQUIRE);
++		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++			return orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:completionHandler:), req, cb) : nil;
++		}
++		t_in_sbd_fm_align++;
++		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "dataTaskWithRequest:completionHandler:", object_getClassName(self));
++		id res = orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:completionHandler:), aligned, cb) : nil;
++		t_in_sbd_fm_align--;
++		return res;
++	    }), (IMP *)&orig_base_dt_cb) ? 1 : 0;
++	if (ov_dt_cb) {
++		scnt += rw_hook_method("__NSURLSessionLocal", "dataTaskWithRequest:completionHandler:", false,
++		    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
++			id (*orig_fn)(id, SEL, NSURLRequest *, id) = __atomic_load_n(&orig_loc_dt_cb, __ATOMIC_ACQUIRE);
++			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++				return orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:completionHandler:), req, cb) : nil;
++			}
++			t_in_sbd_fm_align++;
++			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "dataTaskWithRequest:completionHandler:", object_getClassName(self));
++			id res = orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:completionHandler:), aligned, cb) : nil;
++			t_in_sbd_fm_align--;
++			return res;
++		    }), (IMP *)&orig_loc_dt_cb) ? 1 : 0;
++	}
++
++	/* 3. uploadTaskWithRequest:fromData: */
++	scnt += rw_hook_method("NSURLSession", "uploadTaskWithRequest:fromData:", false,
++	    imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data) {
++		id (*orig_fn)(id, SEL, NSURLRequest *, NSData *) = __atomic_load_n(&orig_base_ut_data, __ATOMIC_ACQUIRE);
++		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++			return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:), req, data) : nil;
++		}
++		t_in_sbd_fm_align++;
++		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithRequest:fromData:", object_getClassName(self));
++		id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:), aligned, data) : nil;
++		t_in_sbd_fm_align--;
++		return res;
++	    }), (IMP *)&orig_base_ut_data) ? 1 : 0;
++	if (ov_ut_data) {
++		scnt += rw_hook_method("__NSURLSessionLocal", "uploadTaskWithRequest:fromData:", false,
++		    imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data) {
++			id (*orig_fn)(id, SEL, NSURLRequest *, NSData *) = __atomic_load_n(&orig_loc_ut_data, __ATOMIC_ACQUIRE);
++			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++				return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:), req, data) : nil;
++			}
++			t_in_sbd_fm_align++;
++			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithRequest:fromData:", object_getClassName(self));
++			id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:), aligned, data) : nil;
++			t_in_sbd_fm_align--;
++			return res;
++		    }), (IMP *)&orig_loc_ut_data) ? 1 : 0;
++	}
++
++	/* 4. uploadTaskWithRequest:fromData:completionHandler: */
++	scnt += rw_hook_method("NSURLSession", "uploadTaskWithRequest:fromData:completionHandler:", false,
++	    imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data, id cb) {
++		id (*orig_fn)(id, SEL, NSURLRequest *, NSData *, id) = __atomic_load_n(&orig_base_ut_data_cb, __ATOMIC_ACQUIRE);
++		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++			return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), req, data, cb) : nil;
++		}
++		t_in_sbd_fm_align++;
++		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithRequest:fromData:completionHandler:", object_getClassName(self));
++		id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), aligned, data, cb) : nil;
++		t_in_sbd_fm_align--;
++		return res;
++	    }), (IMP *)&orig_base_ut_data_cb) ? 1 : 0;
++	if (ov_ut_data_cb) {
++		scnt += rw_hook_method("__NSURLSessionLocal", "uploadTaskWithRequest:fromData:completionHandler:", false,
++		    imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data, id cb) {
++			id (*orig_fn)(id, SEL, NSURLRequest *, NSData *, id) = __atomic_load_n(&orig_loc_ut_data_cb, __ATOMIC_ACQUIRE);
++			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++				return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), req, data, cb) : nil;
++			}
++			t_in_sbd_fm_align++;
++			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithRequest:fromData:completionHandler:", object_getClassName(self));
++			id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), aligned, data, cb) : nil;
++			t_in_sbd_fm_align--;
++			return res;
++		    }), (IMP *)&orig_loc_ut_data_cb) ? 1 : 0;
++	}
++
++	/* 5. uploadTaskWithStreamedRequest: */
++	scnt += rw_hook_method("NSURLSession", "uploadTaskWithStreamedRequest:", false,
++	    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
++		id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_base_ut_stream, __ATOMIC_ACQUIRE);
++		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++			return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithStreamedRequest:), req) : nil;
++		}
++		t_in_sbd_fm_align++;
++		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithStreamedRequest:", object_getClassName(self));
++		id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithStreamedRequest:), aligned) : nil;
++		t_in_sbd_fm_align--;
++		return res;
++	    }), (IMP *)&orig_base_ut_stream) ? 1 : 0;
++	if (ov_ut_stream) {
++		scnt += rw_hook_method("__NSURLSessionLocal", "uploadTaskWithStreamedRequest:", false,
++		    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
++			id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_loc_ut_stream, __ATOMIC_ACQUIRE);
++			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++				return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithStreamedRequest:), req) : nil;
++			}
++			t_in_sbd_fm_align++;
++			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithStreamedRequest:", object_getClassName(self));
++			id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithStreamedRequest:), aligned) : nil;
++			t_in_sbd_fm_align--;
++			return res;
++		    }), (IMP *)&orig_loc_ut_stream) ? 1 : 0;
++	}
++
++	/* 6. downloadTaskWithRequest: */
++	scnt += rw_hook_method("NSURLSession", "downloadTaskWithRequest:", false,
++	    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
++		id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_base_dl, __ATOMIC_ACQUIRE);
++		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++			return orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:), req) : nil;
++		}
++		t_in_sbd_fm_align++;
++		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "downloadTaskWithRequest:", object_getClassName(self));
++		id res = orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:), aligned) : nil;
++		t_in_sbd_fm_align--;
++		return res;
++	    }), (IMP *)&orig_base_dl) ? 1 : 0;
++	if (ov_dl) {
++		scnt += rw_hook_method("__NSURLSessionLocal", "downloadTaskWithRequest:", false,
++		    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
++			id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_loc_dl, __ATOMIC_ACQUIRE);
++			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++				return orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:), req) : nil;
++			}
++			t_in_sbd_fm_align++;
++			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "downloadTaskWithRequest:", object_getClassName(self));
++			id res = orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:), aligned) : nil;
++			t_in_sbd_fm_align--;
++			return res;
++		    }), (IMP *)&orig_loc_dl) ? 1 : 0;
++	}
++
++	/* 7. downloadTaskWithRequest:completionHandler: */
++	scnt += rw_hook_method("NSURLSession", "downloadTaskWithRequest:completionHandler:", false,
++	    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
++		id (*orig_fn)(id, SEL, NSURLRequest *, id) = __atomic_load_n(&orig_base_dl_cb, __ATOMIC_ACQUIRE);
++		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++			return orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:completionHandler:), req, cb) : nil;
++		}
++		t_in_sbd_fm_align++;
++		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "downloadTaskWithRequest:completionHandler:", object_getClassName(self));
++		id res = orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:completionHandler:), aligned, cb) : nil;
++		t_in_sbd_fm_align--;
++		return res;
++	    }), (IMP *)&orig_base_dl_cb) ? 1 : 0;
++	if (ov_dl_cb) {
++		scnt += rw_hook_method("__NSURLSessionLocal", "downloadTaskWithRequest:completionHandler:", false,
++		    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
++			id (*orig_fn)(id, SEL, NSURLRequest *, id) = __atomic_load_n(&orig_loc_dl_cb, __ATOMIC_ACQUIRE);
++			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
++				return orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:completionHandler:), req, cb) : nil;
++			}
++			t_in_sbd_fm_align++;
++			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "downloadTaskWithRequest:completionHandler:", object_getClassName(self));
++			id res = orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:completionHandler:), aligned, cb) : nil;
++			t_in_sbd_fm_align--;
++			return res;
++		    }), (IMP *)&orig_loc_dl_cb) ? 1 : 0;
++	}
++
++	rw_record_boot_hooks(RW_GRP_AA, scnt);
++}
++
 +__attribute__((constructor))
 +static void
 +redwood_store26_init(void)
@@ -26406,6 +27027,7 @@ index 00000000..5aa1c187
 +	g_is_preferences = rw_proc_is_preferences_only(g_proc);
 +	g_is_passd = rw_proc_is_passd_only(g_proc);
 +	g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
++	g_is_music = (strcmp(g_proc, "Music") == 0);
 +	g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
 +	g_is_akd = (strcmp(g_proc, "akd") == 0);
 +	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
@@ -26485,49 +27107,19 @@ index 00000000..5aa1c187
 +		}
 +		bool is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);
 +		bool is_pcs_sync = (strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 || is_sbd);
++		bool is_findmy = (strcmp(g_proc, "findmydeviced") == 0 ||
++		    strcmp(g_proc, "findmylocated") == 0 ||
++		    strcmp(g_proc, "searchpartyd") == 0);
 +		bool is_photo_sync = g_is_photo_sync;
 +		if (g_is_cloudd) {
 +			rw_install_nserror_diag_hooks();
 +			install_cloudd_compat_hooks();
 +			rw_cloudd_register_add_image_if_needed();
-+		} else if (is_pcs_sync || is_photo_sync) {
++		} else if (is_pcs_sync || is_photo_sync || is_findmy) {
 +			rw_install_nserror_diag_hooks();
-+			if (is_sbd) {
++			if (is_sbd || is_findmy) {
 +				install_anisette_hooks();
-+				if (objc_getClass("NSURLSession") != Nil) {
-+					static id (*orig_sbd_dt_req)(id, SEL, NSURLRequest *) = NULL;
-+					static id (*orig_sbd_dt_req_cb)(id, SEL, NSURLRequest *, id) = NULL;
-+					id (^align_sbd_req)(NSURLRequest *) = ^id(NSURLRequest *req) {
-+						if (![req isKindOfClass:[NSURLRequest class]] ||
-+						    req.URL.absoluteString == nil ||
-+						    !rw_url_is_icloud_host(req.URL.absoluteString.UTF8String)) {
-+							return req;
-+						}
-+						NSMutableURLRequest *mreq = [req isKindOfClass:[NSMutableURLRequest class]]
-+						    ? (NSMutableURLRequest *)req : [req mutableCopy];
-+						if (mreq != nil) {
-+							rw_apply_gsa_identity_to_mreq(mreq, nil, "sbd_nsurl");
-+							return mreq;
-+						}
-+						return req;
-+					};
-+					IMP imp1 = imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
-+						NSURLRequest *aligned = align_sbd_req(req);
-+						return orig_sbd_dt_req != NULL
-+						    ? orig_sbd_dt_req(self, @selector(dataTaskWithRequest:), aligned) : nil;
-+					});
-+					IMP imp2 = imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
-+						NSURLRequest *aligned = align_sbd_req(req);
-+						return orig_sbd_dt_req_cb != NULL
-+						    ? orig_sbd_dt_req_cb(self, @selector(dataTaskWithRequest:completionHandler:), aligned, cb) : nil;
-+					});
-+					int scnt = 0;
-+					scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:", false,
-+					    imp1, (IMP *)&orig_sbd_dt_req) ? 1 : 0;
-+					scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:", false,
-+					    imp2, (IMP *)&orig_sbd_dt_req_cb) ? 1 : 0;
-+					rw_record_boot_hooks(RW_GRP_AA, scnt);
-+				}
++				rw_install_sbd_fm_nsurl_hooks(is_findmy, is_sbd ? "sbd_nsurl" : "fm_nsurl");
 +			}
 +		}
 +		if (g_is_bgst_sync) {
@@ -26535,7 +27127,7 @@ index 00000000..5aa1c187
 +			install_bgst_photo_hooks();
 +			rw_photo_bgst_register_add_image_if_needed();
 +		}
-+		if (g_is_cloudd || is_pcs_sync || is_photo_sync ||
++		if (g_is_cloudd || is_pcs_sync || is_photo_sync || is_findmy ||
 +		    rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 +			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 +			rw_log("redwood_store[%s]: loaded (icloud_kc_only=1 kc=1 bgst=%d cloudd_compat=%d hooks=%s)\n",
@@ -26566,11 +27158,20 @@ index 00000000..5aa1c187
 +		return;
 +	}
 +	if (g_is_fp_guard_only) {
++		if (g_is_itunescloudd || g_is_music) {
++			g_needs_kc_compat = true;
++			install_akd_kc_hooks();
++			install_http3_session_hooks();
++			rw_load_storefront();
++			rw_install_nserror_diag_hooks();
++		}
 +		rw_install_all_objc_hooks();
 +		install_fp_ipc_hooks();
-+		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
++		if (g_is_itunescloudd || g_is_music ||
++		    rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 +			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-+			rw_log("redwood_store[%s]: loaded (fp_guard_only=1 hooks=%s)\n", g_proc, hooks_buf);
++			rw_log("redwood_store[%s]: loaded (fp_guard_only=1 kc=%d hooks=%s)\n",
++			    g_proc, g_needs_kc_compat ? 1 : 0, hooks_buf);
 +		}
 +		if (!rw_store_hooks_complete_for_proc()) {
 +			install_bundle_rehook();
@@ -39848,7 +40449,7 @@ index e9521240..ae9e9f17 100644
      case B_proc_info_extended_id: return proc_info_extended_id(c, a);
      default: {
 diff --git a/kernel/bsd_fs.cpp b/kernel/bsd_fs.cpp
-index 32138bc1..5028d7eb 100644
+index 32138bc1..b2323536 100644
 --- a/kernel/bsd_fs.cpp
 +++ b/kernel/bsd_fs.cpp
 @@ -40,6 +40,7 @@
@@ -39984,7 +40585,17 @@ index 32138bc1..5028d7eb 100644
  // The xsecurity of a *_extended call: a kauth_filesec in the guest's memory (darwin.h,
  // filesec_size), or none at 0. XNU's kauth_copyinfilesec reads it whole before the call does
  // anything else: EFAULT where it cannot be read, EINVAL where it is not one. The ACL is not
-@@ -583,8 +702,110 @@ size_t local_ino_slot(int32_t fsid, uint64_t ino) {
+@@ -455,7 +574,8 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
+     auto& value = scratch.value;
+     ssize_t n = llistxattr(src, names, sizeof names);
+     for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
+-      if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
++      if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0 ||
++          strcmp(names + i, d::kDecmpfsAttr) == 0) continue;
+       ssize_t v = lgetxattr(src, names + i, value, sizeof value);
+       if (v >= 0) lsetxattr(dst, names + i, value, static_cast<size_t>(v), 0);
+     }
+@@ -583,8 +703,114 @@ size_t local_ino_slot(int32_t fsid, uint64_t ino) {
    return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kLocalInoCacheSize);
  }
  
@@ -40068,19 +40679,23 @@ index 32138bc1..5028d7eb 100644
 +  return v != 0;
 +}
 +
-+uint64_t find_sync_root_inode(const char* guest_path) {
++uint64_t find_sync_root_inode(const char* guest_path, bool include_self = true) {
 +  char cur[path::kMax];
 +  size_t len = strlen(guest_path);
 +  if (len == 0 || len >= sizeof cur) return 0;
 +  memcpy(cur, guest_path, len + 1);
 +  Mount orig_mnt = mount_of(cur);
++  bool check_cur = include_self;
 +  for (;;) {
-+    char hp[path::kMax];
-+    if (path::resolve(cur, true, hp) == 0) {
-+      struct stat st{};
-+      if (stat(hp, &st) == 0 && S_ISDIR(st.st_mode) && has_sync_root_xattr(hp, -1, true))
-+        return strcmp(cur, orig_mnt.on) == 0 ? 2ull : static_cast<uint64_t>(st.st_ino);
++    if (check_cur) {
++      char hp[path::kMax];
++      if (path::resolve(cur, true, hp) == 0) {
++        struct stat st{};
++        if (stat(hp, &st) == 0 && S_ISDIR(st.st_mode) && has_sync_root_xattr(hp, -1, true))
++          return strcmp(cur, orig_mnt.on) == 0 ? 2ull : static_cast<uint64_t>(st.st_ino);
++      }
 +    }
++    check_cur = true;
 +    Mount mnt = mount_of(cur);
 +    if (strcmp(cur, orig_mnt.on) == 0 || strcmp(cur, mnt.on) == 0 || strcmp(cur, "/") == 0) break;
 +    char* slash = strrchr(cur, '/');
@@ -40097,7 +40712,7 @@ index 32138bc1..5028d7eb 100644
  // Darwin bsd/sys/attr.h: ATTR_CMNEXT_* share the fork bitmap.
  constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtLinkId = 0x10, kCmnExtNoFirmlinkPath = 0x20,
                     kCmnExtRealDev = 0x40, kCmnExtRealFsid = 0x80;
-@@ -610,12 +831,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -610,12 +836,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
    memcpy(al, gp<uint8_t>(alist), 24);
    uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4], fork = al[5];
    const bool use_fork = (options & kFsoptCmnExtended) != 0;
@@ -40111,7 +40726,7 @@ index 32138bc1..5028d7eb 100644
    // A name can be replaced between stat and the document ID query. Pin
    // the same inode for both, including no-follow bulk directory entries.
    struct Pin {
-@@ -644,20 +865,22 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -644,20 +870,22 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
      d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
    }
    bool returned = common & 0x80000000u;
@@ -40139,7 +40754,7 @@ index 32138bc1..5028d7eb 100644
    // Size of the fixed part, to place variable data after it.
    uint32_t fixed = 4 + (returned ? 20 : 0);
    for (int b = 0; b < 31; ++b)
-@@ -675,11 +898,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -675,11 +903,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
    static const uint8_t kFile[14] = {4, 8, 8, 4, 4, 4, 4, 4, 8, 8, 8, 0, 8, 8};
    for (int b = 0; b < 14; ++b)
      if (rf & (1u << b)) fixed += kFile[b];
@@ -40154,7 +40769,7 @@ index 32138bc1..5028d7eb 100644
  
    AttrOut o{gp<uint8_t>(buf), static_cast<uint32_t>(size), 4, fixed, false};
    // ATTR_CMN_ERROR comes right after the returned set, out of bit order, and only when
-@@ -688,7 +909,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -688,7 +914,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
    // its four bytes stay counted in the fixed part (XNU's attr_pack_common).
    const bool error_packed = (rc & 0x20000000u) && (!returned || (options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
    if (returned) {
@@ -40163,7 +40778,7 @@ index 32138bc1..5028d7eb 100644
      o.put(set, 20);
    }
    if (error_packed) o.put32(0);
-@@ -699,17 +920,42 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -699,17 +925,42 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
    bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
    if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
    uint32_t flags = 0, document = 0;
@@ -40211,43 +40826,35 @@ index 32138bc1..5028d7eb 100644
      record_inode_path(devid, st.st_ino, guest_path, listed);
    uint64_t parent_ino = vol_root ? 1 : 2;
    if (!vol_root && (rc & (0x80u | 0x4000000u))) {
-@@ -733,6 +979,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
-     }
-   }
-   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
-+  uint32_t dbg_gen = 0, dbg_docid = 0;
-   for (int b = 0; b < 31; ++b) {
-     if (!(rc & (1u << b))) continue;
-     switch (1u << b) {
-@@ -762,8 +1009,25 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -762,8 +1013,25 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
        case 0x10000: o.put32(st.st_gid); break;  // group
        case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
        case 0x40000: o.put32(flags); break;
 -      case 0x80000: o.put32(0); break;
 -      case 0x100000: o.put32(document); break;
 +      case 0x80000: {
-+        uint64_t mix = static_cast<uint64_t>(st.st_ctim.tv_sec) * 1000000007ULL ^
-+                       static_cast<uint64_t>(st.st_ctim.tv_nsec) ^
-+                       (static_cast<uint64_t>(st.st_mtim.tv_sec) << 17) ^
++        // APFS write generation count reflects content changes, not metadata-only
++        // updates (xattr/chmod/chflags/fsctl) that bump Linux st_ctim.
++        uint64_t mix = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000007ULL ^
 +                       static_cast<uint64_t>(st.st_mtim.tv_nsec) ^
-+                       static_cast<uint64_t>(st.st_size);
++                       (static_cast<uint64_t>(st.st_size) * 2654435761ULL);
 +        uint32_t gen = static_cast<uint32_t>(mix ^ (mix >> 32));
-+        dbg_gen = gen ? gen : 1u;
-+        o.put32(dbg_gen);
++        o.put32(gen ? gen : 1u);
 +        break;
 +      }
-+      case 0x100000:
-+        dbg_docid = document;
-+        if (!d::g_macos_ssv && !dbg_docid && (flags & d::UF_TRACKED_)) {
++      case 0x100000: {
++        uint32_t docid = document;
++        if (!d::g_macos_ssv && !docid && (flags & d::UF_TRACKED_)) {
 +          uint32_t id = static_cast<uint32_t>(st.st_ino ^ (st.st_ino >> 32));
-+          dbg_docid = id ? id : 1u;
++          docid = id ? id : 1u;
 +        }
-+        o.put32(dbg_docid);
++        o.put32(docid);
 +        break;
++      }
        case 0x200000: o.put32(7); break;  // user access: R|W|X
        case 0x400000: o.ref("", 0); break;
        case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
-@@ -781,7 +1045,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -781,7 +1049,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
    }
    if (rv) {
      struct statfs hs{};
@@ -40260,7 +40867,7 @@ index 32138bc1..5028d7eb 100644
      uint64_t total = hs.f_blocks * hs.f_bsize, freeb = hs.f_bfree * hs.f_bsize, avail = hs.f_bavail * hs.f_bsize;
      if (!d::g_macos_ssv && strcmp(mnt.on, "/") == 0) {
        freeb = total;
-@@ -824,6 +1092,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -824,6 +1096,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
            const bool path_from_id = !d::g_macos_ssv || !strcmp(mnt.on, kMacPreboot);
            const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
                                      0x2000 | (path_from_id ? 0x4000u : 0u) | 0x10000 | 0x20000 |
@@ -40270,7 +40877,7 @@ index 32138bc1..5028d7eb 100644
                                      (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
            uint32_t caps[8] = {fmt_caps,
                                0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |
-@@ -856,7 +1127,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -856,7 +1131,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
          case 0x1: o.put32(static_cast<uint32_t>(st.st_nlink)); break;
          case 0x2: {
            uint32_t n = 0;
@@ -40285,7 +40892,7 @@ index 32138bc1..5028d7eb 100644
              while (dirent* e = readdir(dd))
                if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++n;
              closedir(dd);
-@@ -889,32 +1166,63 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
+@@ -889,28 +1170,54 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
        }
      }
    }
@@ -40362,16 +40969,7 @@ index 32138bc1..5028d7eb 100644
    }
    uint32_t total = o.var;
    if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
-   if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
-+  if (strstr(guest_path, "wharf/wharf/propagate/"))
-+    ILOG(kTrap, "  wharf attr ino %llu par %llu sz %lld blk %lld fl %#x gen %#x doc %u mt %ld ct %ld ovf %d",
-+         (unsigned long long)st.st_ino, (unsigned long long)parent_ino, (long long)st.st_size,
-+         (long long)st.st_blocks, flags, dbg_gen, dbg_docid, (long)st.st_mtim.tv_sec,
-+         (long)st.st_ctim.tv_sec, o.overflow ? 1 : 0);
-   return Sys::ok();
- }
- 
-@@ -934,13 +1242,8 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
+@@ -934,13 +1241,8 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
  // options (FSOPT_*).
  constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x80002000u, kFileSet = 0x20u;
  constexpr uint64_t kAttrMaxBuffer = 8192;
@@ -40387,25 +40985,11 @@ index 32138bc1..5028d7eb 100644
  
  // Whether the caller may write the file, by the guest's owner and mode of it (the host's
  // say nothing: every guest user is the one host user).
-@@ -986,6 +1289,9 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
-     int e = cas ? d::compare_guest_flags(file, proc::cred().euid, st.st_uid,
-                                          flags.expected, flags.desired, &flags.actual)
-                 : d::set_guest_flags(file, -1, flags.desired);
-+    if (cas)
-+      ILOG(kTrap, "  cas_flags ino %llu exp %#x des %#x act %#x -> %d",
-+           (unsigned long long)st.st_ino, flags.expected, flags.desired, flags.actual, e);
-     if (e) return Sys::fail(e);
-   }
-   // Report the previous flags on both a match and a mismatch.
-@@ -1028,12 +1334,35 @@ Sys unlink_file(const char* name) {
+@@ -1028,12 +1330,29 @@ Sys unlink_file(const char* name) {
    return host(path::unlink_file(name));
  }
  
 +namespace {
-+inline bool trace_wharf_path(const char* p) {
-+  return p && (strstr(p, "wharf/") || strstr(p, "1383556"));
-+}
-+
 +[[gnu::noinline]] void update_ino_cache_after_rename(const char* from, const char* to, unsigned flags) {
 +  auto refresh = [](const char* host_path) {
 +    char guest[path::kMax];
@@ -40428,13 +41012,11 @@ index 32138bc1..5028d7eb 100644
 -    return host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
 +    Sys r = host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
 +    if (!r.err) update_ino_cache_after_rename(from, to, flags);
-+    if (trace_wharf_path(from) || trace_wharf_path(to))
-+      ILOG(kTrap, "  wharf rename %s -> %s flags %#x err %d", from, to, flags, r.err);
 +    return r;
    };
    const bool swap = flags & 2u;  // RENAME_EXCHANGE
    if (!d::g_macos_ssv) return perform();
-@@ -1231,9 +1560,11 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
+@@ -1231,9 +1550,11 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
    if (is_link) has_flags = false;
    const uint32_t old_flags = is_link ? 0 : d::get_guest_flags(host_path, fd, follow);
    if (has_flags) {
@@ -40448,18 +41030,7 @@ index 32138bc1..5028d7eb 100644
    }
    // The owner is the superuser's to change; the group the owner's, to one of its own.
    if (has_uid && new_uid == st.st_uid) has_uid = false;
-@@ -1287,6 +1618,10 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
-     // unless the same call gives the creation time (tests/abi/setattrlist.c).
-     d::lower_guest_crtime(host_path, fd, before.st_ctim, follow);
-   }
-+  if (common & (0x200u | 0x400u | 0x20000u | 0x40000u))
-+    ILOG(kTrap, "  setattr ino %llu cmn %#x old_fl %#x new_fl %#x hf %d hm %d mode %#o ct %ld mt %ld",
-+         (unsigned long long)st.st_ino, common, old_flags, new_flags, has_flags ? 1 : 0,
-+         has_mode ? 1 : 0, new_mode, (long)crtime.tv_sec, (long)ts[1].tv_sec);
-   return Sys::ok();
- }
- 
-@@ -2082,6 +2417,7 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
+@@ -2082,6 +2403,7 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
    static const char* const kPriorityRoots[] = {
        "/private/var/mobile/Containers/Shared/AppGroup",
        "/private/var/mobile/Containers/Data/Application",
@@ -40467,7 +41038,7 @@ index 32138bc1..5028d7eb 100644
    };
    constexpr int kPriorityDepth = 3;
    constexpr int kPriorityBudget = 2048;
-@@ -2397,7 +2733,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -2397,7 +2719,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
        *out = host(rmdir(hp));
        return true;
@@ -40476,16 +41047,7 @@ index 32138bc1..5028d7eb 100644
        bool isat = n == B_unlinkat;
        if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
        if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-@@ -2408,6 +2744,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
-       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
-       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
-       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
-+      if (trace_wharf_path(hp))
-+        ILOG(kTrap, "  wharf %s %s err %d", rmd ? "rmdir" : (n == B_delete ? "delete" : "unlink"), hp, out->err);
-       return true;
-     }
-     case B_rename: case B_renameat: case B_renameatx_np: {
-@@ -2464,14 +2802,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -2464,14 +2786,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        }
        return true;
      }
@@ -40511,7 +41073,7 @@ index 32138bc1..5028d7eb 100644
        *out = r ? Sys::fail(r) : Sys::ok();
        return true;
      }
-@@ -2489,13 +2830,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -2489,13 +2814,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        *out = r ? Sys::fail(r) : Sys::ok();
        return true;
      }
@@ -40525,7 +41087,46 @@ index 32138bc1..5028d7eb 100644
      case B_chown: case B_lchown: case B_fchown: case B_fchownat: {
        // (path|fd, uid, gid) / fchownat(dirfd, path, uid, gid, flag); -1 keeps a value
        struct stat st;
-@@ -2599,16 +2933,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -2521,34 +2839,21 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+       *out = err_own ? Sys::fail(err_own) : Sys::ok();
+       return true;
+     }
+-    case B_chflags: case B_fchflags: case B_fsctl: case B_ffsctl: {
+-      const bool ctl = n == B_fsctl || n == B_ffsctl;
+-      const uint32_t req = static_cast<uint32_t>(a[1]);
+-      if (ctl && req != kCasBsdFlags) {
+-        // Unhandled file-system private requests: no snapshot, sealed state or device status.
+-        uint32_t len = (req >> 16) & 0x1FFF;
+-        ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
+-             static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
+-        if ((req & 0x40000000u) && a[2] && len) memset(gp<uint8_t>(a[2]), 0, len);
+-        *out = Sys::ok();
+-        return true;
+-      }
++    case B_chflags: case B_fchflags: {
+       int held;
+-      if (n == B_fchflags || n == B_ffsctl) {
++      if (n == B_fchflags) {
+         held = hold_file(static_cast<int>(a[0]));
+         if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
+       } else {
+         char name[kDarwinPathMax];
+         if ((e = copy_in_path(a[0], name))) { *out = Sys::fail(e); return true; }
+-        const bool no_links = ctl && (a[3] & kFsoptNoFollowAny);
+         const bool dir_only = name[0] && name[strlen(name) - 1] == '/';
+-        const bool follow = dir_only || !ctl || !(a[3] & (kFsoptNoFollow | kFsoptNoFollowAny));
+-        if ((e = path::resolve(name, follow, hp, nullptr, nullptr, no_links))) { *out = Sys::fail(e); return true; }
++        if ((e = path::resolve(name, true, hp))) { *out = Sys::fail(e); return true; }
+         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
+         held = open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW | (dir_only ? O_DIRECTORY : 0));
+         if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+       }
+-      *out = change_flags(held, a[ctl ? 2 : 1], ctl);
++      *out = change_flags(held, a[1], false);
+       close(held);
+       return true;
+     }
+@@ -2599,16 +2904,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
        *out = checked_truncate(hp, static_cast<off_t>(a[1]));
        return true;
@@ -40556,7 +41157,7 @@ index 32138bc1..5028d7eb 100644
      // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
      // installs from stalling on host block-device flushes during boot.
      // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
-@@ -2852,8 +3194,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -2852,8 +3165,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        const bool dir_only = len > 0 && gpth[len - 1] == '/';
        const bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
        const bool no_links = (opts & kFsoptNoFollowAny) != 0;
@@ -40572,7 +41173,7 @@ index 32138bc1..5028d7eb 100644
        if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
        *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
        return true;
-@@ -2877,12 +3224,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -2877,12 +3195,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        bool isat = n == B_setattrlistat;
        int64_t dirfd = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_;
        uint64_t opts = isat ? a[5] : a[4];
@@ -40585,7 +41186,7 @@ index 32138bc1..5028d7eb 100644
        char name[kDarwinPathMax];
        if ((e = copy_in_path(a[isat ? 1 : 0], name))) { *out = Sys::fail(e); return true; }
        // A path that ends in a slash names a directory: a link there is followed, and
-@@ -2900,7 +3241,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -2900,7 +3212,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
        // component: the resolver answers ELOOP for one in the middle.
        const bool no_links = (opts & kFsoptNoFollowAny) != 0;
@@ -40599,7 +41200,7 @@ index 32138bc1..5028d7eb 100644
        if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
        if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
        // The file itself, held from here to the last change (do_setattrlist).
-@@ -3054,12 +3400,35 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -3054,12 +3371,35 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        // (path|fd, name, value, size, position, options)
        char nm[256];
        if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
@@ -40639,11 +41240,12 @@ index 32138bc1..5028d7eb 100644
        }
        if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
        *out = host(r);
-@@ -3071,17 +3440,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -3071,17 +3411,25 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
        // host check existence in the same operation that writes the value.
        if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
 +      if (n == B_setxattr && (a[5] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
++      if (!(a[5] & 0x20) && !strcmp(nm, d::kDecmpfsAttr)) { *out = Sys::fail(d::ENOTSUP_); return true; }
 +      const bool no_links = (a[5] & 0x40) != 0;
 +      const bool follow = !no_links && !(a[5] & 1);
        int flags = (a[5] & 2) ? XATTR_CREATE : (a[5] & 4) ? XATTR_REPLACE : 0;
@@ -40668,7 +41270,7 @@ index 32138bc1..5028d7eb 100644
        }
        if (r < 0 && errno == ENODATA) *out = Sys::fail(d::ENOATTR_);
        else if (r < 0 && !flags && (errno == ENOTSUP || errno == EOPNOTSUPP)) *out = Sys::ok();
-@@ -3091,16 +3467,38 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -3091,16 +3439,38 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
      case B_removexattr: case B_fremovexattr: {
        char nm[256];
        if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
@@ -40710,7 +41312,7 @@ index 32138bc1..5028d7eb 100644
        }
        if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
        *out = host(r);
-@@ -3111,6 +3509,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -3111,6 +3481,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        // XATTR_RESOLVE_BENEATH. As for getattrlist, don't weaken a restricted lookup.
        bool no_links = a[3] & 0x40;
        bool follow = !no_links && !(a[3] & 1);
@@ -40718,7 +41320,7 @@ index 32138bc1..5028d7eb 100644
        if (n == B_listxattr && (a[3] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
        if (n == B_listxattr &&
            ((e = copy_in_path(a[0], gpath)) ||
-@@ -3122,15 +3521,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -3122,15 +3493,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
          *out = Sys::fail(d::EPERM_);
          return true;
        }
@@ -40740,7 +41342,7 @@ index 32138bc1..5028d7eb 100644
            char proc[64];
            path::format_proc_self_fd(proc, sizeof proc, fd);
            return listxattr(proc, buf, size);
-@@ -3148,12 +3548,29 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -3148,12 +3520,29 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
          names = large.data();
          bytes = list(names, large.size());
        }
@@ -40771,7 +41373,7 @@ index 32138bc1..5028d7eb 100644
            memmove(names + used, cur + 5, len - 5);
            used += len - 5;
          }
-@@ -3241,4 +3658,227 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -3241,4 +3630,295 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
    }
  }
  
@@ -40779,53 +41381,109 @@ index 32138bc1..5028d7eb 100644
 +
 +[[gnu::noinline]] Sys set_dataless_cmpfs_attrs(const char* hp, int fd, const struct stat& st,
 +                                                bool follow, uint64_t data) {
-+  if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
-+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
++  int accmode = -1;
++  if (fd >= 0) {
++    int fl = fcntl(fd, F_GETFL);
++    if (fl >= 0) accmode = fl & O_ACCMODE;
++  }
++  auto fail_log = [&](const char* step, int d_err, int h_err, const struct stat& s,
++                      size_t len) -> Sys {
++    ILOG(kTrap,
++         "  decmpfs set failed at %s: err %d (host %d) fd %d acc %d mode %#o uid %u sz %lld klen %zu",
++         step, d_err, h_err, fd, accmode, (unsigned)s.st_mode, (unsigned)s.st_uid,
++         (long long)s.st_size, len);
++    return Sys::fail(d_err);
++  };
++  if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp))
++    return fail_log("rofs", d::EROFS_, 0, st, 0);
++  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
++    return fail_log("type", d::EINVAL_, 0, st, 0);
 +  struct DatalessCmpfsArg {
 +    uint64_t data_ptr;
 +    uint64_t data_len;
 +  } arg{};
-+  if (!copy_in(&arg, data, sizeof arg)) return Sys::fail(d::EFAULT_);
++  if (!copy_in(&arg, data, sizeof arg))
++    return fail_log("copy_arg", d::EFAULT_, 0, st, 0);
 +  if (!arg.data_ptr || arg.data_len < d::kDecmpfsHdrSize || arg.data_len > d::kDecmpfsMaxSize)
-+    return Sys::fail(d::EINVAL_);
++    return fail_log("arg_len", d::EINVAL_, 0, st, static_cast<size_t>(arg.data_len));
 +  uint8_t kbuf[d::kDecmpfsMaxSize];
 +  const size_t klen = static_cast<size_t>(arg.data_len);
-+  if (!copy_in(kbuf, arg.data_ptr, klen)) return Sys::fail(d::EFAULT_);
-+  if (int e = d::validate_dataless_cmpfs_hdr(kbuf, klen)) return Sys::fail(e);
++  if (!copy_in(kbuf, arg.data_ptr, klen))
++    return fail_log("copy_data", d::EFAULT_, 0, st, klen);
++  if (int e = d::validate_dataless_cmpfs_hdr(kbuf, klen))
++    return fail_log("hdr", e, 0, st, klen);
 +
 +  char proc[32];
 +  if (fd >= 0) path::format_proc_self_fd(proc, sizeof proc, fd);
 +  AttrHold hold(st);
 +  struct stat cur_st{};
 +  int sr = fd >= 0 ? fstat(fd, &cur_st) : (follow ? stat(hp, &cur_st) : lstat(hp, &cur_st));
-+  if (sr != 0) return Sys::fail(d::err(errno));
-+  if (!S_ISREG(cur_st.st_mode) && !S_ISDIR(cur_st.st_mode)) return Sys::fail(d::EINVAL_);
-+  d::apply_guest_mode(cur_st, fd >= 0 ? proc : hp, -1, fd >= 0 ? true : follow, true, false);
-+  if (proc::cred().euid != 0 && cur_st.st_uid != proc::cred().euid) return Sys::fail(d::EPERM_);
-+  if (S_ISREG(cur_st.st_mode) && cur_st.st_size > 0) {
-+    int tr = fd >= 0 ? ftruncate(fd, 0) : truncate(hp, 0);
-+    if (tr != 0 && fd >= 0 && (errno == EBADF || errno == EINVAL)) tr = truncate(proc, 0);
-+    if (tr != 0) return Sys::fail(d::err(errno));
++  if (sr != 0) {
++    int h_err = errno;
++    return fail_log("stat", d::err(h_err), h_err, st, klen);
 +  }
++  if (!S_ISREG(cur_st.st_mode) && !S_ISDIR(cur_st.st_mode))
++    return fail_log("cur_type", d::EINVAL_, 0, cur_st, klen);
++  d::apply_guest_mode(cur_st, fd >= 0 ? proc : hp, -1, fd >= 0 ? true : follow, true, false);
++  if (proc::cred().euid != 0 && cur_st.st_uid != proc::cred().euid)
++    return fail_log("perm", d::EPERM_, 0, cur_st, klen);
++
++  // Snapshot existing decmpfs xattr so we can restore or remove it if a later step fails.
++  uint8_t old_xbuf[d::kDecmpfsMaxSize];
++  ssize_t old_xlen = fd >= 0 ? fs_fd_getxattr(fd, d::kDecmpfsAttr, old_xbuf, sizeof old_xbuf)
++                             : (follow ? getxattr(hp, d::kDecmpfsAttr, old_xbuf, sizeof old_xbuf)
++                                       : lgetxattr(hp, d::kDecmpfsAttr, old_xbuf, sizeof old_xbuf));
++  const bool old_xattr_saved = old_xlen >= 0;
++  const bool old_xattr_absent = old_xlen < 0 && (errno == ENODATA || errno == ENOENT);
++  auto restore_xattr = [&]() {
++    if (old_xattr_saved) {
++      int rr = fd >= 0 ? fs_fd_setxattr(fd, d::kDecmpfsAttr, old_xbuf, static_cast<size_t>(old_xlen), 0)
++                       : (follow ? setxattr(hp, d::kDecmpfsAttr, old_xbuf, static_cast<size_t>(old_xlen), 0)
++                                 : lsetxattr(hp, d::kDecmpfsAttr, old_xbuf, static_cast<size_t>(old_xlen), 0));
++      if (rr != 0)
++        ILOG(kTrap, "  decmpfs rollback setxattr failed: host %d fd %d", errno, fd);
++    } else if (old_xattr_absent) {
++      int rr = fd >= 0 ? fs_fd_removexattr(fd, d::kDecmpfsAttr)
++                       : (follow ? removexattr(hp, d::kDecmpfsAttr) : lremovexattr(hp, d::kDecmpfsAttr));
++      if (rr != 0 && errno != ENODATA && errno != ENOENT)
++        ILOG(kTrap, "  decmpfs rollback removexattr failed: host %d fd %d", errno, fd);
++    }
++  };
++
 +  int xr = fd >= 0 ? fs_fd_setxattr(fd, d::kDecmpfsAttr, kbuf, klen, 0)
 +                   : (follow ? setxattr(hp, d::kDecmpfsAttr, kbuf, klen, 0)
 +                             : lsetxattr(hp, d::kDecmpfsAttr, kbuf, klen, 0));
-+  if (xr != 0) return Sys::fail(d::err(errno));
-+  uint32_t cur = 0;
-+  if (int e = d::read_guest_flags(fd >= 0 ? nullptr : hp, fd, follow, &cur, nullptr))
-+    return Sys::fail(e);
-+  if (!(cur & d::UF_COMPRESSED_)) {
-+    if (int e = d::set_guest_flags(fd >= 0 ? nullptr : hp, fd, cur | d::UF_COMPRESSED_, follow))
-+      return Sys::fail(e);
++  if (xr != 0) {
++    int h_err = errno;
++    return fail_log("setxattr", d::err(h_err), h_err, cur_st, klen);
 +  }
-+  uint32_t d_magic = 0, d_type = 0;
-+  uint64_t d_size = 0;
-+  memcpy(&d_magic, kbuf, 4);
-+  memcpy(&d_type, kbuf + 4, 4);
-+  memcpy(&d_size, kbuf + 8, 8);
-+  ILOG(kTrap, "  decmpfs set ino %llu len %zu magic %#x type %#x sz %llu cur_fl %#x -> %#x",
-+       (unsigned long long)cur_st.st_ino, klen, d_magic, d_type, (unsigned long long)d_size, cur,
-+       cur | d::UF_COMPRESSED_);
++  uint32_t cur = 0;
++  if (int e = d::read_guest_flags(fd >= 0 ? nullptr : hp, fd, follow, &cur, nullptr)) {
++    restore_xattr();
++    return fail_log("read_flags", e, 0, cur_st, klen);
++  }
++  bool flags_updated = false;
++  if (!(cur & d::UF_COMPRESSED_)) {
++    if (int e = d::set_guest_flags(fd >= 0 ? nullptr : hp, fd, cur | d::UF_COMPRESSED_, follow)) {
++      restore_xattr();
++      return fail_log("set_flags", e, 0, cur_st, klen);
++    }
++    flags_updated = true;
++  }
++  if (S_ISREG(cur_st.st_mode) && cur_st.st_size > 0) {
++    int tr = fd >= 0 ? ftruncate(fd, 0) : truncate(hp, 0);
++    if (tr != 0 && fd >= 0 && (errno == EBADF || errno == EINVAL)) tr = truncate(proc, 0);
++    if (tr != 0) {
++      int h_err = errno;
++      // Restore flags first because clearing UF_COMPRESSED also removes kDecmpfsAttr.
++      if (flags_updated) {
++        if (int re = d::set_guest_flags(fd >= 0 ? nullptr : hp, fd, cur, follow))
++          ILOG(kTrap, "  decmpfs rollback set_guest_flags failed: err %d fd %d", re, fd);
++      }
++      restore_xattr();
++      return fail_log("truncate", d::err(h_err), h_err, cur_st, klen);
++    }
++  }
 +  return Sys::ok();
 +}
 +
@@ -40851,9 +41509,6 @@ index 32138bc1..5028d7eb 100644
 +  int r = fd >= 0 ? fs_fd_removexattr(fd, d::kDecmpfsAttr)
 +                  : (follow ? removexattr(hp, d::kDecmpfsAttr) : lremovexattr(hp, d::kDecmpfsAttr));
 +  int rm_err = r != 0 ? errno : 0;
-+  if (trace_wharf_path(hp))
-+    ILOG(kTrap, "  wharf decmpfs unset %s ino %llu cur_fl %#x rm_err %d", hp,
-+         (unsigned long long)cur_st.st_ino, cur, rm_err);
 +  if (rm_err != 0 && rm_err != ENODATA && rm_err != ENOENT) return Sys::fail(d::err(rm_err));
 +  return Sys::ok();
 +}
@@ -40877,7 +41532,9 @@ index 32138bc1..5028d7eb 100644
 +    case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
 +    case 0x80104a39u:  // APFSIOC_SET_DATALESS_CMPFS_ATTRS
 +    case 0x80044a7au:  // APFSIOC_UNSET_DATALESS_CMPFS_ATTRS
-+    case 0xc00c4114u:  // FSIOC_CAS_BSDFLAGS
++    case 0xc0184a4fu:  // APFSIOC_UPDATE_PURGENCY_RESTORE
++    case 0xc0304a6fu:  // APFSIOC_SET_PURGEABLE_EXT
++    case kCasBsdFlags:   // FSIOC_CAS_BSDFLAGS
 +      break;
 +    case 0x80104102u:  // FSIOC_SET_PACKAGE_EXTS
 +      return Sys::ok();
@@ -40887,14 +41544,16 @@ index 32138bc1..5028d7eb 100644
 +        memset(gp<uint8_t>(data), 0, len);
 +      }
 +      return Sys::ok();
-+    default:
-+      ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
-+           static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
-+      if ((req & 0x40000000u) && data && len) {
++    default: {
++      const bool pure_ior = (req & 0xc0000000u) == 0x40000000u;
++      ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): %s", bsd_name(n), req,
++           static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len, pure_ior ? "zeroes" : "kept");
++      if (pure_ior && data && len) {
 +        if (!vm::range_in_guest(data, len)) return Sys::fail(d::EFAULT_);
 +        memset(gp<uint8_t>(data), 0, len);
 +      }
 +      return Sys::ok();
++    }
 +  }
 +
 +  char hp[path::kMax], gpth_resolved[path::kMax];
@@ -40944,7 +41603,8 @@ index 32138bc1..5028d7eb 100644
 +    case 0x40084a4au:    // APFSIOC_GET_SYNC_ROOT_ID
 +    case 0x40084a73u: {  // APFSIOC_GET_SYNC_ROOT
 +      if (int e = check_buf(8)) return Sys::fail(e);
-+      uint64_t root_id = gpth_resolved[0] ? find_sync_root_inode(gpth_resolved) : 0;
++      const bool include_self = (req == 0x40084a73u);
++      uint64_t root_id = gpth_resolved[0] ? find_sync_root_inode(gpth_resolved, include_self) : 0;
 +      memcpy(gp<uint8_t>(data), &root_id, 8);
 +      return Sys::ok();
 +    }
@@ -40987,7 +41647,17 @@ index 32138bc1..5028d7eb 100644
 +    case 0x80044a7au:  // APFSIOC_UNSET_DATALESS_CMPFS_ATTRS
 +      if (int e = check_buf(4)) return Sys::fail(e);
 +      return unset_dataless_cmpfs_attrs(hp, fd, st, follow);
-+    case 0xc00c4114u: {  // FSIOC_CAS_BSDFLAGS
++    case 0xc0184a4fu:  // APFSIOC_UPDATE_PURGENCY_RESTORE
++      if (int e = check_buf(24)) return Sys::fail(e);
++      if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp))
++        return Sys::fail(d::EROFS_);
++      return Sys::ok();
++    case 0xc0304a6fu:  // APFSIOC_SET_PURGEABLE_EXT
++      if (int e = check_buf(48)) return Sys::fail(e);
++      if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp))
++        return Sys::fail(d::EROFS_);
++      return Sys::ok();
++    case kCasBsdFlags: {  // FSIOC_CAS_BSDFLAGS
 +      int held = fd >= 0 ? hold_file(fd) : open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW);
 +      if (held < 0) return Sys::fail(fd >= 0 ? d::EBADF_ : d::err(errno));
 +      Sys r = change_flags(held, data, true);
@@ -41261,7 +41931,7 @@ index 7db953d3..7e6ca71a 100644
        if (usize < 4) return Sys::fail(d::ERANGE_);
        if (!copy_out(uaddr, &flags, 4)) return Sys::fail(d::EFAULT_);
 diff --git a/kernel/darwin.cpp b/kernel/darwin.cpp
-index 0dba798d..612a5ec6 100644
+index 0dba798d..94aa3d24 100644
 --- a/kernel/darwin.cpp
 +++ b/kernel/darwin.cpp
 @@ -8,6 +8,7 @@
@@ -41379,7 +42049,7 @@ index 0dba798d..612a5ec6 100644
  // Files on the immutable System volume or /dev default to root:wheel and normally carry no
  // user.idroid.* xattrs. Set-ID firmware files are the exception: extraction records their
  // APFS owner/group so exec does not collapse a nonzero setgid group to wheel. Skipping the
-@@ -258,13 +317,88 @@ static int write_flags(const char* host_path, int fd, bool follow, FileFlags val
+@@ -258,13 +317,86 @@ static int write_flags(const char* host_path, int fd, bool follow, FileFlags val
    return 0;
  }
  
@@ -41434,10 +42104,8 @@ index 0dba798d..612a5ec6 100644
 +  }
 +}
 +
-+bool is_decmpfs_hidden(const char* host_path, int fd, bool follow) {
-+  uint32_t flags = 0;
-+  if (read_guest_flags(host_path, fd, follow, &flags, nullptr) != 0) return false;
-+  return (flags & UF_COMPRESSED_) != 0u;
++bool is_decmpfs_hidden(const char* /*host_path*/, int /*fd*/, bool /*follow*/) {
++  return true;
 +}
 +
 +void clear_dataless_on_truncate(const char* host_path, int fd, bool follow) {
@@ -41471,7 +42139,7 @@ index 0dba798d..612a5ec6 100644
  }
  
  int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
-@@ -273,6 +407,13 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow)
+@@ -273,6 +405,13 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow)
    int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
    if (r != 0) return err(errno);
    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
@@ -41485,7 +42153,7 @@ index 0dba798d..612a5ec6 100644
    uint32_t document = 0;
    if (g_macos_ssv && (flags & UF_TRACKED_)) {
      uint32_t before;
-@@ -282,12 +423,34 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow)
+@@ -282,12 +421,40 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow)
      } else if (flags == before) return 0;
    }
    if (flags == 0 && !g_macos_ssv) {
@@ -41494,11 +42162,14 @@ index 0dba798d..612a5ec6 100644
 -    else lremovexattr(host_path, kFlagsAttr);
 +    rm_xattr(kFlagsAttr);
 +    rm_xattr(kDocumentAttr);
++    rm_xattr(kDecmpfsAttr);
      return 0;
    }
 -  return write_flags(host_path, fd, follow, {flags, document});
 +  if (g_macos_ssv) {
-+    return write_flags(host_path, fd, follow, {flags, document});
++    int e = write_flags(host_path, fd, follow, {flags, document});
++    if (e == 0 && !(flags & UF_COMPRESSED_)) rm_xattr(kDecmpfsAttr);
++    return e;
 +  }
 +  r = fd >= 0 ? fd_setxattr(fd, kFlagsAttr, &flags, 4, 0)
 +              : (follow ? setxattr(host_path, kFlagsAttr, &flags, 4, 0)
@@ -41519,12 +42190,15 @@ index 0dba798d..612a5ec6 100644
 +    } else {
 +      rm_xattr(kDocumentAttr);
 +    }
++    if (!(flags & UF_COMPRESSED_)) {
++      rm_xattr(kDecmpfsAttr);
++    }
 +  }
 +  return 0;
  }
  
  namespace {
-@@ -329,7 +492,7 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
+@@ -329,7 +496,7 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
    // user.* xattrs only on regular files and directories (set_guest_flags).
    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
    int64_t v[2] = {sec, nsec};
@@ -41533,7 +42207,7 @@ index 0dba798d..612a5ec6 100644
                : (follow ? setxattr(host_path, kCrtimeAttr, v, sizeof v, 0)
                          : lsetxattr(host_path, kCrtimeAttr, v, sizeof v, 0));
    if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
-@@ -346,16 +509,7 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec,
+@@ -346,16 +513,7 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec,
    int64_t v[2];
    ssize_t n;
    if (fd >= 0) {
@@ -41551,7 +42225,7 @@ index 0dba798d..612a5ec6 100644
    } else {
      n = follow ? getxattr(host_path, kCrtimeAttr, v, sizeof v) : lgetxattr(host_path, kCrtimeAttr, v, sizeof v);
    }
-@@ -490,12 +644,12 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
+@@ -490,12 +648,12 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
    if (n < 0) return errno == ENODATA ? 0 : err(errno);
    if (n == sizeof(uint32_t)) {
      *flags = record.before.flags;
@@ -41568,7 +42242,7 @@ index 0dba798d..612a5ec6 100644
      *document = old;
      return 0;
    }
-@@ -533,9 +687,42 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
+@@ -533,9 +691,42 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
  uint32_t get_guest_flags(const char* host_path, int fd, bool follow, uint32_t* document) {
    uint32_t flags;
    read_guest_flags(host_path, fd, follow, &flags, document);
@@ -41611,7 +42285,7 @@ index 0dba798d..612a5ec6 100644
  // Without a recorded owner: the user's home is the user's, the rest root:wheel. On iOS that is
  // mobile:mobile (501:501). On a Mac a user's primary group is staff (20): fwprep provisions
  // darwin as 501:20 (its passwd line and dslocal record), and XNU reports /Users/darwin so.
-@@ -615,11 +802,11 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
+@@ -615,11 +806,11 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
    int r;
    if (uid == def.uid && gid == def.gid && (uid == 0 || !g_macos_ssv)) {
      if (is_new) return 0;
@@ -41625,7 +42299,7 @@ index 0dba798d..612a5ec6 100644
                  : (follow ? setxattr(host_path, kOwnerAttr, v, 8, 0) : lsetxattr(host_path, kOwnerAttr, v, 8, 0));
    }
    // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
-@@ -637,6 +824,32 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
+@@ -637,6 +828,32 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
    return 0;
  }
  
@@ -41658,7 +42332,7 @@ index 0dba798d..612a5ec6 100644
  void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                        bool need_owner, bool need_mode) {
    const bool immutable = host_path && is_immutable_system_path(host_path);
-@@ -647,7 +860,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
+@@ -647,7 +864,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
      for (const char* b = strchr(rel, 'B'); b; b = strchr(b + 1, 'B')) {
        if (b > host_path && b[-1] == '/' && strncmp(b, "Blobs/.idroid/", 14) == 0) {
          uint32_t links;
@@ -41667,7 +42341,7 @@ index 0dba798d..612a5ec6 100644
                              : lgetxattr(host_path, kBlobLinks, &links, sizeof links);
          if (n == sizeof links) st.st_nlink = links;
          break;
-@@ -671,7 +884,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
+@@ -671,7 +888,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
    }
    if (need_owner) {
      uint32_t own[2];
@@ -41676,7 +42350,7 @@ index 0dba798d..612a5ec6 100644
                           : (follow ? getxattr(host_path, kOwnerAttr, own, 8) : lgetxattr(host_path, kOwnerAttr, own, 8));
      if (on == 8) {
        st.st_uid = own[0];
-@@ -684,7 +897,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
+@@ -684,7 +901,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
    }
    if (!need_mode || S_ISLNK(st.st_mode)) return;
    uint16_t v;
@@ -41686,7 +42360,7 @@ index 0dba798d..612a5ec6 100644
    if (n == 2) st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
  }
 diff --git a/kernel/darwin.h b/kernel/darwin.h
-index 51676d0a..2282c997 100644
+index 51676d0a..0c9333c0 100644
 --- a/kernel/darwin.h
 +++ b/kernel/darwin.h
 @@ -19,6 +19,7 @@ enum : int {
@@ -41728,7 +42402,7 @@ index 51676d0a..2282c997 100644
 +// uncompressed size into *logical_size and zeroes *alloc_blocks.
 +void apply_dataless_stat(const char* host_path, int fd, bool follow, bool is_reg,
 +                         uint32_t* flags, int64_t* logical_size = nullptr, int64_t* alloc_blocks = nullptr);
-+// True when com.apple.decmpfs should be hidden unless XATTR_SHOWCOMPRESSION is requested.
++// True when com.apple.decmpfs must be hidden (always, unless XATTR_SHOWCOMPRESSION is requested).
 +bool is_decmpfs_hidden(const char* host_path, int fd, bool follow = true);
 +// Clears UF_COMPRESSED_ and removes user.com.apple.decmpfs on a regular file after truncation.
 +void clear_dataless_on_truncate(const char* host_path, int fd, bool follow = true);
@@ -41746,7 +42420,7 @@ index 51676d0a..2282c997 100644
  // keeps no settable birth time. Safari's SandboxBroker stamps a download bundle's creation
  // date and refuses to move the finished file out without it reading back (inferred from its
 diff --git a/kernel/ipc.cpp b/kernel/ipc.cpp
-index 36075331..88c1f875 100644
+index 36075331..90c08f19 100644
 --- a/kernel/ipc.cpp
 +++ b/kernel/ipc.cpp
 @@ -27,6 +27,8 @@
@@ -42107,33 +42781,18 @@ index 36075331..88c1f875 100644
    if (r) {
      release_right(dest_id, right);
      drop_send(notifier);
-@@ -4089,7 +4158,24 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
+@@ -4089,7 +4158,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
              if (uint64_t err = scan_msg_descriptors(buf, a.send_size, a.bits, nullptr, nullptr, nullptr, nullptr)) {
                return err;
              }
 -            if (send_nonblock || (has_send_timeout && a.timeout_ms > 0 && remaining_ns(send_deadline) <= 0)) {
 +            const bool timed_out =
 +                send_nonblock || (has_send_timeout && a.timeout_ms > 0 && remaining_ns(send_deadline) <= 0);
-+            const char* slash = strrchr(g_exe_path, '/');
-+            const char* proc_base = slash ? slash + 1 : g_exe_path;
-+            if (!strcmp(proc_base, "fileproviderd") || !strcmp(proc_base, "bird") ||
-+                !strcmp(proc_base, "cloudd") || !strcmp(proc_base, "Files") ||
-+                !strcmp(proc_base, "com.apple.CloudDocs.iCloudDriveFileProvider") ||
-+                !strcmp(proc_base, "cloudphotod") || !strcmp(proc_base, "assetsd")) {
-+              static std::atomic<uint32_t> fp_ql_logs{0};
-+              if (fp_ql_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
-+                logf("ikernel: qlimit %s(%d) port %#x count %u/%u exp %d opts %#llx to %llu %s",
-+                     proc_base, g->tasks[g_task].pid, a.remote, g->ports[re->port].count,
-+                     g->ports[re->port].qlimit, g->ports[re->port].qlimit_explicit ? 1 : 0,
-+                     (unsigned long long)a.options, (unsigned long long)a.timeout_ms,
-+                     timed_out ? "TIMED_OUT" : "WAIT");
-+              }
-+            }
 +            if (timed_out) {
                if (send_notify) arm_send_possible_on_timeout(g_task, re, g->ports[re->port], a.remote);
                return MACH_SEND_TIMED_OUT;
              }
-@@ -4111,7 +4197,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
+@@ -4111,7 +4182,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                send_err = MACH_SEND_INVALID_DEST;
              } else {
                Msg* m;
@@ -42142,7 +42801,7 @@ index 36075331..88c1f875 100644
                if (!send_err) {
                  m->dest_right = right == R_RECEIVE ? static_cast<uint8_t>(R_SEND) : right;
                  if (right == R_SEND) m->dest_send_port = dest_id;
-@@ -4199,6 +4285,11 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name, uint64_t key) {
+@@ -4199,6 +4270,11 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name, uint64_t key) {
    return true;
  }
  
@@ -47459,7 +48118,7 @@ index af3911c1..2e7f416b 100644
  	root := t.TempDir()
  	writeTestApp(t, filepath.Join(root, "Applications/Home.app"), "com.apple.Home", "1")
 diff --git a/tools/fwprep/launchd.go b/tools/fwprep/launchd.go
-index e89b7334..8ee34c1d 100644
+index e89b7334..5ff9b030 100644
 --- a/tools/fwprep/launchd.go
 +++ b/tools/fwprep/launchd.go
 @@ -19,7 +19,7 @@ import (
@@ -47467,7 +48126,7 @@ index e89b7334..8ee34c1d 100644
  // Bump whenever the pruning rules change so existing roots automatically re-prune from
  // launchd.plist.orig on the next `fwprep data`.
 -const launchdPruneVersion = "p1-2-v34\n"
-+const launchdPruneVersion = "p1-2-v35\n"
++const launchdPruneVersion = "p1-2-v36\n"
  
  // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
  // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -47484,7 +48143,7 @@ index e89b7334..8ee34c1d 100644
  //
  // Daemons whose live clients retry-loop on bootstrap_look_up or break Home Screen boot
  // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
-@@ -186,12 +186,12 @@ var launchdDisabledLabels = []string{
+@@ -186,21 +186,19 @@ var launchdDisabledLabels = []string{
  	"com.apple.sociallayerd",
  	"com.apple.cmfsyncagent",
  
@@ -47499,8 +48158,9 @@ index e89b7334..8ee34c1d 100644
 +	"com.apple.adid",
  	"com.apple.watchlistd",
  	"com.apple.sportsd",
- 	"com.apple.itunescloudd",
-@@ -200,7 +200,6 @@ var launchdDisabledLabels = []string{
+-	"com.apple.itunescloudd",
+ 	"com.apple.icloudmailagent",
+ 	"com.apple.atc",
  	"com.apple.biomesyncd",
  	"com.apple.videosubscriptionsd",
  	"com.apple.gamed",
@@ -47508,7 +48168,7 @@ index e89b7334..8ee34c1d 100644
  	"com.apple.seserviced",
  	"com.apple.frauddefensed",
  
-@@ -215,7 +214,6 @@ var launchdDisabledLabels = []string{
+@@ -215,7 +213,6 @@ var launchdDisabledLabels = []string{
  	"com.apple.UsageTrackingAgent",
  	"com.apple.FamilyControlsAgent",
  	"com.apple.ManagedSettingsAgent",
@@ -47516,7 +48176,7 @@ index e89b7334..8ee34c1d 100644
  	"com.apple.askpermissiond",
  	"com.apple.deviceconfigurationd",
  	"com.apple.DeviceConfigurationAgent",
-@@ -243,10 +241,9 @@ var launchdDisabledLabels = []string{
+@@ -243,10 +240,9 @@ var launchdDisabledLabels = []string{
  	"com.apple.pfd",
  	"com.apple.mediaanalysisd",
  
@@ -47528,7 +48188,7 @@ index e89b7334..8ee34c1d 100644
  	// Aborts immediately with ENODEV (FileIndexerDaemon.swift:638) after probing unsupported
  	// APFS/HFS volume fsctls and EndpointSecurity, crash-looping 20+ times during boot once
  	// searchd / spotlight.IndexAgent are available on demand.
-@@ -255,10 +252,10 @@ var launchdDisabledLabels = []string{
+@@ -255,10 +251,10 @@ var launchdDisabledLabels = []string{
  	"com.apple.remoteappintentsd",
  	"com.apple.contacts.postersyncd",
  	"com.apple.contacts.donation-agent",
@@ -47541,7 +48201,7 @@ index e89b7334..8ee34c1d 100644
  var accountServiceLabels = []string{
  	"com.apple.cloudd",
  	"com.apple.apsd",
-@@ -267,7 +264,6 @@ var accountServiceLabels = []string{
+@@ -267,7 +263,6 @@ var accountServiceLabels = []string{
  	"com.apple.akd",
  	"com.apple.cdpd",
  	"com.apple.followupd",
@@ -47549,15 +48209,7 @@ index e89b7334..8ee34c1d 100644
  	"com.apple.ctkd",
  	"com.apple.identityservicesd",
  	"com.apple.syncdefaultsd",
-@@ -276,6 +272,7 @@ var accountServiceLabels = []string{
- 	"com.apple.icloud.searchpartyd",
- }
- 
-+
- // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them
- // out of disabled.plist again on roots that have them there.
- //
-@@ -374,6 +371,8 @@ var accountServiceLabels = []string{
+@@ -374,6 +369,8 @@ var accountServiceLabels = []string{
  //	no such service the session is invalidated at once and Settings opens it again without
  //	a pause, some 60 times a second on its main thread, in the background too.
  var launchdReenabledLabels = append([]string{
@@ -47566,7 +48218,7 @@ index e89b7334..8ee34c1d 100644
  	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
  	"com.apple.gamepolicyd",
  	"com.apple.deviceaccessd",
-@@ -399,14 +398,21 @@ var launchdReenabledLabels = append([]string{
+@@ -399,14 +396,22 @@ var launchdReenabledLabels = append([]string{
  	"com.apple.photoanalysisd",
  	"com.apple.siriactionsd",
  	"com.apple.linkd",
@@ -47575,6 +48227,7 @@ index e89b7334..8ee34c1d 100644
 -	"com.apple.amsaccountsd",
  	"com.apple.appstored",
  	"com.apple.itunesstored",
++	"com.apple.itunescloudd",
 +	"com.apple.ind",
 +	"com.apple.familycircled",
 +	"com.apple.amsaccountsd",
@@ -47591,7 +48244,7 @@ index e89b7334..8ee34c1d 100644
  	"com.apple.bookassetd",
  	"com.apple.financed",
  	"com.apple.ScreenTimeAgent",
-@@ -433,7 +439,8 @@ var launchdDisabledAppExtensions = []string{}
+@@ -433,7 +438,8 @@ var launchdDisabledAppExtensions = []string{}
  //	LauncherControlExtension, three rounds of four, and the Home Screen never gets an entry
  //	(issue #342, a Xiaomi 15 and a Galaxy S23 Ultra with the same twelve traps).
  var launchdEagerLabels = map[string]bool{
@@ -47601,7 +48254,7 @@ index e89b7334..8ee34c1d 100644
  }
  
  // Daemons that keep only their firmware RunAtLoad (KeepAlive and LaunchEvents still go): the
-@@ -450,6 +457,18 @@ var launchdStartupLabels = map[string]bool{
+@@ -450,6 +456,18 @@ var launchdStartupLabels = map[string]bool{
  	"com.apple.mobiletimerd": true,
  }
  
@@ -47620,7 +48273,7 @@ index e89b7334..8ee34c1d 100644
  // Core system daemons whose launchd.plist definitions stay completely untouched (eager
  // RunAtLoad/KeepAlive/LaunchEvents preserved). Includes hardware-adjacent daemons whose
  // clients spin-loop or stall backboardd if disabled or deferred.
-@@ -493,7 +512,9 @@ var launchdCoreKeepLabels = map[string]bool{
+@@ -493,7 +511,9 @@ var launchdCoreKeepLabels = map[string]bool{
  	"com.apple.PerfPowerServices":              true,
  	"com.apple.seld":                           true,
  	"com.apple.aonsensed":                      true,
@@ -47630,7 +48283,7 @@ index e89b7334..8ee34c1d 100644
  }
  
  const launchdCacheSumFile = ".launchd.sha256"
-@@ -544,7 +565,9 @@ func validBinaryPlist(path string) bool {
+@@ -544,7 +564,9 @@ func validBinaryPlist(path string) bool {
  // A pruned cache may contain only our jobs. It is not a firmware source.
  func hasNativeJobs(jobs map[string]any) bool {
  	for key, raw := range jobs {
@@ -47641,7 +48294,7 @@ index e89b7334..8ee34c1d 100644
  			return true
  		}
  	}
-@@ -689,6 +712,18 @@ func pruneLaunchdCache(root string) error {
+@@ -689,6 +711,18 @@ func pruneLaunchdCache(root string) error {
  			_ = writeFileAtomic(filepath.Join(xpcDir, ".launchd.own"), []byte(ownJobsStamp(root, st)))
  		}
  	}
@@ -47660,7 +48313,7 @@ index e89b7334..8ee34c1d 100644
  	return writeFileAtomic(stampPath, []byte(wantStamp))
  }
  
-@@ -784,9 +819,9 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
+@@ -784,9 +818,9 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
  				delete(job, "RunAtLoad")
  			}
  			delete(job, "KeepAlive")
@@ -47673,7 +48326,7 @@ index e89b7334..8ee34c1d 100644
  				delete(job, "LaunchEvents")
  			}
  		}
-@@ -803,6 +838,7 @@ const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist
+@@ -803,6 +837,7 @@ const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist
  const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
  const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
  const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
@@ -47681,7 +48334,7 @@ index e89b7334..8ee34c1d 100644
  
  func installerJob() map[string]any {
  	return map[string]any{
-@@ -815,6 +851,17 @@ func installerJob() map[string]any {
+@@ -815,6 +850,17 @@ func installerJob() map[string]any {
  	}
  }
  
@@ -47699,7 +48352,7 @@ index e89b7334..8ee34c1d 100644
  func locationJob() map[string]any {
  	return map[string]any{
  		"Label":            "dev.idroid.location",
-@@ -826,18 +873,19 @@ func locationJob() map[string]any {
+@@ -826,18 +872,19 @@ func locationJob() map[string]any {
  	}
  }
  
@@ -47723,7 +48376,7 @@ index e89b7334..8ee34c1d 100644
  }
  
  // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
-@@ -890,8 +938,8 @@ func ensureOwnJobs(root string) error {
+@@ -890,8 +937,8 @@ func ensureOwnJobs(root string) error {
  }
  
  // ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer always, the DNS
@@ -47734,7 +48387,7 @@ index e89b7334..8ee34c1d 100644
  func ownJobs(root string, lds map[string]any) bool {
  	want := installerJob()
  	changed := !reflect.DeepEqual(lds[installerJobKey], want)
-@@ -920,6 +968,15 @@ func ownJobs(root string, lds map[string]any) bool {
+@@ -920,6 +967,15 @@ func ownJobs(root string, lds map[string]any) bool {
  		services[service] = true
  		changed = true
  	}
@@ -47750,7 +48403,7 @@ index e89b7334..8ee34c1d 100644
  	// The location daemon (guest/location), where the app has put it there: it runs from the
  	// start and is started again unless it ended by itself (an iOS without the interface it
  	// uses).
-@@ -1043,6 +1100,9 @@ func jobCmd(args []string) (result error) {
+@@ -1043,6 +1099,9 @@ func jobCmd(args []string) (result error) {
  		return errors.Join(err, ensureOwnJobs(*root))
  	}
  	if !isWatch(*root) {
