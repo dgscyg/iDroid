@@ -44,6 +44,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/threads.h"
+#include "../../kernel/tcp_endpoints.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
@@ -122,6 +123,9 @@ namespace proc {
 void* shared_slot(const char* name, size_t size) {
   // The first listener binds before fork, as the kernel creates its shared slots before fork.
   static void* slot = mmap(nullptr, sizeof(shm::Lock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  // NECP clients handed to another process (none here).
+  static void* offers = mmap(nullptr, 72 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (!strcmp(name, "necp-offers") && offers != MAP_FAILED && size <= 72 * 1024) return offers;
   if (slot == MAP_FAILED || strcmp(name, "loopback") || size != sizeof(shm::Lock)) abort();
   return slot;
 }
@@ -131,6 +135,7 @@ Cred& cred() {
 }
 int32_t self_pid() { return 10; }
 int32_t guest_pid_of(int32_t host_pid) { return host_pid == getpid() ? self_pid() : -1; }
+int32_t host_pid_of(int32_t pid) { return pid == self_pid() ? getpid() : -1; }
 uint64_t start_abstime_of(int32_t) { return 500; }
 int snapshot_net(NetSnapshot* out, int max_out) {
   if (!out || max_out < 1) return 0;
@@ -150,6 +155,7 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 
 namespace idroid::trap {
 static int pending_receiver = -1;
+bool entitlement(const char*, const char*, char*, size_t) { return false; }
 bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
@@ -872,6 +878,9 @@ int main() {
   rights_control_truncation();
   socket_buffer_sizes();
 
+  // Exercise the Mac socket snapshots with a private table.
+  static tcp_endpoints::Bucket buckets[tcp_endpoints::kBuckets]{};
+  tcp_endpoints::buckets = buckets;
   // A listener on the loopback and one connection to it.
   trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
   int listener = static_cast<int>(r.v0);
@@ -906,7 +915,23 @@ int main() {
   check("recv(MSG_OOB) returns the urgent byte",
         r.err == 0 && r.v0 == 1 && *P<char>(kData) == urgent);
 
+  struct stat socket_id{};
+  tcp_endpoints::Tuple tuple{};
+  check("connected TCP snapshot", !fstat(client, &socket_id) && tcp_endpoints::lookup(socket_id, tuple) &&
+        tuple.state == 4 && tuple.remote_port == port);
+  int alias = dup(client);
+  check("replace a duplicate with the listener", alias >= 0 && dup2(listener, alias) == alias);
+  tcp_endpoints::disconnected(alias, socket_id);
+  check("reused fd keeps original snapshot intact", tcp_endpoints::lookup(socket_id, tuple));
+  close(alias);
+  linger reset{1, 0};
+  check("request a peer reset", !setsockopt(server, SOL_SOCKET, SO_LINGER, &reset, sizeof reset));
   close(server);
+  pollfd ready{client, POLLIN, 0};
+  check("peer reset received", poll(&ready, 1, 1000) == 1 && (ready.revents & POLLERR));
+  tcp_endpoints::connected(client);
+  check("no stale TCP snapshot after reset", !tcp_endpoints::lookup(socket_id, tuple));
+  tcp_endpoints::buckets = nullptr;
   close(client);
   close(listener);
 
@@ -1099,6 +1124,132 @@ int main() {
     ssize_t s4 = send(ctl, "x", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
     check("Exec closes ntstat peer", s4 < 0 && errno == ECONNREFUSED);
     close(ctl);
+  }
+
+  // Non-loopback UDP 443 connect and connectx must fail immediately with ENETUNREACH
+  // so HTTP/3 / QUIC falls back to TCP cleanly, while loopback UDP 443 stays allowed.
+  {
+    constexpr int kDarwinENetUnreach = 51;
+    auto u = call(B_socket, {2 /*AF_INET*/, SOCK_DGRAM, 0});
+    int ufd = int(u.v0);
+    check("UDP socket for QUIC block test", !u.err && ufd >= 0);
+    if (ufd >= 0) {
+      darwin_in(kAddr, htons(443), htonl(0x01010101u));
+      auto rc = call(B_connect, {static_cast<uint64_t>(ufd), G(kAddr), 16});
+      check("connect UDP 443 non-loopback returns ENETUNREACH", rc.err == kDarwinENetUnreach);
+
+      struct Endpoints {
+        uint32_t srcif;
+        uint64_t src;
+        uint32_t src_len;
+        uint64_t dst;
+        uint32_t dst_len;
+      } ep{0, 0, 0, G(kAddr), 16};
+      memcpy(gmem + kData, &ep, sizeof ep);
+      auto rcx = call(B_connectx, {static_cast<uint64_t>(ufd), G(kData), 0, 0, 0, 0, 0, 0});
+      check("connectx UDP 443 non-loopback returns ENETUNREACH", rcx.err == kDarwinENetUnreach);
+
+      darwin_in(kAddr, htons(443), htonl(INADDR_LOOPBACK));
+      auto rl = call(B_connect, {static_cast<uint64_t>(ufd), G(kAddr), 16});
+      check("connect UDP 443 loopback not blocked by QUIC filter", rl.err != kDarwinENetUnreach);
+      close(ufd);
+    }
+  }
+
+  // Darwin SOL_SOCKET and IPPROTO_TCP options used by cloudd, accountsd, and NSURLSession.
+  {
+    auto sl = call(B_socket, {2 /*AF_INET*/, SOCK_STREAM, 0});
+    int lfd = int(sl.v0);
+    darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+    auto sb = call(B_bind, {static_cast<uint64_t>(lfd), G(kAddr), 16});
+    socklen_t alen = 16;
+    memcpy(gmem + kLen, &alen, sizeof alen);
+    auto sg = call(B_getsockname, {static_cast<uint64_t>(lfd), G(kAddr), G(kLen)});
+    auto sli = call(B_listen, {static_cast<uint64_t>(lfd), 4});
+    auto sc = call(B_socket, {2 /*AF_INET*/, SOCK_STREAM, 0});
+    int cfd = int(sc.v0);
+    auto sco = call(B_connect, {static_cast<uint64_t>(cfd), G(kAddr), 16});
+    socklen_t plen = 16;
+    memcpy(gmem + kLen, &plen, sizeof plen);
+    auto sa = call(B_accept, {static_cast<uint64_t>(lfd), G(kPeer), G(kLen)});
+    int afd = int(sa.v0);
+    check("TCP loopback sockets for sockopt tests", !sl.err && !sb.err && !sg.err && !sli.err && !sc.err && !sco.err && !sa.err && cfd >= 0 && afd >= 0);
+    if (cfd >= 0 && afd >= 0) {
+      constexpr uint64_t kSolSocket = 0xffff;
+      constexpr uint64_t kProtoTcp = 6;
+      constexpr uint64_t kSoNread = 0x1020;
+      constexpr uint64_t kSoTrafficClass = 0x1086;
+      constexpr uint64_t kSoNecpClientUuid = 0x1111;
+      constexpr uint64_t kSoNoWakeFromSleep = 0x10000;
+      constexpr uint64_t kTcpConnectionInfo = 0x106;
+      constexpr uint64_t kTcpInfo = 0x200;
+
+      // SO_NREAD reflects buffered bytes via FIONREAD.
+      const char payload[5] = {'h', 'e', 'l', 'l', 'o'};
+      ssize_t wn = write(afd, payload, sizeof payload);
+      check("write payload for SO_NREAD", wn == 5);
+      struct pollfd pfd{cfd, POLLIN, 0};
+      poll(&pfd, 1, 1000);
+      int nread_val = -1;
+      socklen_t nread_len = sizeof nread_val;
+      memcpy(gmem + kData, &nread_val, sizeof nread_val);
+      memcpy(gmem + kLen, &nread_len, sizeof nread_len);
+      auto rn = call(B_getsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNread, G(kData), G(kLen)});
+      memcpy(&nread_val, gmem + kData, sizeof nread_val);
+      check("getsockopt SO_NREAD returns 5 bytes", !rn.err && nread_val == 5);
+
+      // Advisory scalar options: SO_TRAFFIC_CLASS and SO_NOWAKEFROMSLEEP.
+      int one = 1;
+      memcpy(gmem + kData, &one, sizeof one);
+      auto stc = call(B_setsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoTrafficClass, G(kData), sizeof one});
+      auto snw = call(B_setsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNoWakeFromSleep, G(kData), sizeof one});
+      check("setsockopt SO_TRAFFIC_CLASS & SO_NOWAKEFROMSLEEP succeed", !stc.err && !snw.err);
+
+      int got_int = 99;
+      socklen_t got_len = sizeof got_int;
+      memcpy(gmem + kData, &got_int, sizeof got_int);
+      memcpy(gmem + kLen, &got_len, sizeof got_len);
+      auto gnw = call(B_getsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNoWakeFromSleep, G(kData), G(kLen)});
+      memcpy(&got_int, gmem + kData, sizeof got_int);
+      check("getsockopt SO_NOWAKEFROMSLEEP returns 0", !gnw.err && got_int == 0);
+
+      // SO_NECP_CLIENTUUID (16-byte UUID set/get).
+      uint8_t uuid[16];
+      memset(uuid, 0xAB, sizeof uuid);
+      memcpy(gmem + kData, uuid, sizeof uuid);
+      auto su = call(B_setsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNecpClientUuid, G(kData), sizeof uuid});
+      socklen_t ulen = sizeof uuid;
+      memcpy(gmem + kLen, &ulen, sizeof ulen);
+      auto gu = call(B_getsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNecpClientUuid, G(kData), G(kLen)});
+      memcpy(uuid, gmem + kData, sizeof uuid);
+      memcpy(&ulen, gmem + kLen, sizeof ulen);
+      bool all_zero = true;
+      for (uint8_t b : uuid) if (b != 0) all_zero = false;
+      check("SO_NECP_CLIENTUUID set/get succeeds and zeroes", !su.err && !gu.err && ulen == 16 && all_zero);
+
+      // TCP_CONNECTION_INFO (112-byte ConnectionInfo) / TCP_INFO on connected socket reports tcpi_state == 4 (ESTABLISHED).
+      uint8_t info[120];
+      memset(info, 0xFF, sizeof info);
+      socklen_t ilen = sizeof info;
+      memcpy(gmem + kData, info, sizeof info);
+      memcpy(gmem + kLen, &ilen, sizeof ilen);
+      auto gci = call(B_getsockopt, {static_cast<uint64_t>(cfd), kProtoTcp, kTcpConnectionInfo, G(kData), G(kLen)});
+      memcpy(info, gmem + kData, sizeof info);
+      memcpy(&ilen, gmem + kLen, sizeof ilen);
+      check("getsockopt TCP_CONNECTION_INFO returns ESTABLISHED", !gci.err && ilen == 112 && info[0] == 4);
+
+      memset(info, 0xFF, sizeof info);
+      ilen = sizeof info;
+      memcpy(gmem + kData, info, sizeof info);
+      memcpy(gmem + kLen, &ilen, sizeof ilen);
+      auto gti = call(B_getsockopt, {static_cast<uint64_t>(cfd), kProtoTcp, kTcpInfo, G(kData), G(kLen)});
+      memcpy(info, gmem + kData, sizeof info);
+      memcpy(&ilen, gmem + kLen, sizeof ilen);
+      check("getsockopt TCP_INFO returns ESTABLISHED", !gti.err && ilen == sizeof info && info[0] == 4);
+    }
+    if (afd >= 0) close(afd);
+    if (cfd >= 0) close(cfd);
+    if (lfd >= 0) close(lfd);
   }
 
   auto test_csum16 = [](const uint8_t* data, size_t len) -> uint16_t {

@@ -66,6 +66,22 @@ asm(".text\n"
     "  ldp x18, x30, [sp], #32\n"
     "  ret\n");
 
+// The Objective-C runtime also reads thread data outside libSystem.
+extern void* scratch_pool_push(uintptr_t);
+extern void objc_autoreleasePoolPop(void*);
+asm(".text\n"
+    ".p2align 2\n"
+    "_scratch_pool_push:\n"
+    "  stp x18, x30, [sp, #-32]!\n"
+    "  str x0, [sp, #16]\n"
+    "  mov x18, x0\n"
+    "  bl _objc_autoreleasePoolPush\n"
+    "  ldr x9, [sp, #16]\n"
+    "  cmp x9, x18\n"
+    "  csel x0, x0, xzr, eq\n"
+    "  ldp x18, x30, [sp], #32\n"
+    "  ret\n");
+
 static void* pidpath_worker(void* arg) {
   int* fail = (int*)arg;
   for (int i = 0; i < 64; ++i) {
@@ -277,8 +293,9 @@ int main(int argc, char** argv) {
     int st = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_UTILITY);
     int gt = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD);
     int gp2 = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS);
-    int ok = (sp == 0 && gp == IOPOL_THROTTLE && st == 0 && gt == IOPOL_UTILITY && gp2 == IOPOL_THROTTLE);
-    printf("iopolicy: proc=%d thr=%d proc2=%d -> %s\n", gp, gt, gp2, ok ? "ok" : "FAIL");
+    int mat = getiopolicy_np(3 /* IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES */, IOPOL_SCOPE_PROCESS);
+    int ok = (sp == 0 && gp == IOPOL_THROTTLE && st == 0 && gt == IOPOL_UTILITY && gp2 == IOPOL_THROTTLE && mat == 1);
+    printf("iopolicy: proc=%d thr=%d proc2=%d mat=%d -> %s\n", gp, gt, gp2, mat, ok ? "ok" : "FAIL");
     bad += !ok;
   }
 
@@ -598,6 +615,16 @@ int main(int argc, char** argv) {
     int ok = r == 0 && p && !((uintptr_t)p & 15);
     free(p);
     printf("posix_memalign with scratch x18: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  {
+    void* outer = scratch_pool_push(0x1a7c);
+    void* inner = outer ? scratch_pool_push(0x1a7c) : NULL;
+    int ok = outer && inner && outer != inner;
+    if (inner) objc_autoreleasePoolPop(inner);
+    if (outer) objc_autoreleasePoolPop(outer);
+    printf("nested autorelease pools with scratch x18: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

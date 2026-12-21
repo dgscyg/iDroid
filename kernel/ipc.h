@@ -137,11 +137,13 @@ enum : uint32_t {
   MACH_SEND_TOO_LARGE = 0x1000000e,
   MACH_SEND_INVALID_TYPE = 0x1000000f,
   MACH_SEND_INVALID_HEADER = 0x10000010,
+  MACH_SEND_INVALID_VOUCHER = 0x10000015,
   MACH_RCV_INVALID_NAME = 0x10004002,
   MACH_RCV_TIMED_OUT = 0x10004003,
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
   MACH_RCV_PORT_CHANGED = 0x10004006,
+  MACH_RCV_INVALID_DATA = 0x10004008,
   MACH_RCV_PORT_DIED = 0x10004009,
 };
 
@@ -232,6 +234,7 @@ struct MsgArgs {
   uint32_t rcv_size;
   uint32_t rcv_name;
   uint64_t timeout_ms;
+  uint64_t aux;       // vector receive's auxiliary buffer (empty aux header), 0 if none
 };
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 
@@ -253,6 +256,8 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 // A nonzero key binds a knote to the original port generation, checked under the IPC lock.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr, uint64_t key = 0);
+// Trailer byte size encoded in mach_msg_option64_t (MACH_RCV_TRAILER_TYPE).
+uint32_t trailer_size(uint64_t options);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,

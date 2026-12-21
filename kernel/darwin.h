@@ -2,6 +2,7 @@
 
 // Darwin ABI values the kernel speaks to the guest, and conversions from Linux's.
 #pragma once
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <time.h>
@@ -12,13 +13,15 @@ namespace idroid::darwin {
 enum : int {
   EPERM_ = 1, ENOENT_ = 2, ESRCH_ = 3, EINTR_ = 4, EIO_ = 5, EBADF_ = 9, ECHILD_ = 10,
   EDEADLK_ = 11, ENOMEM_ = 12, EACCES_ = 13, EFAULT_ = 14, EBUSY_ = 16, EEXIST_ = 17, EXDEV_ = 18,
-  ENODEV_ = 19, ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25, ENOSPC_ = 28,
+  ENODEV_ = 19, ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25,
+  EFBIG_ = 27, ENOSPC_ = 28,
   ESPIPE_ = 29, EROFS_ = 30, EPIPE_ = 32, ERANGE_ = 34, EAGAIN_ = 35, EINPROGRESS_ = 36,
   EALREADY_ = 37, ENOTSOCK_ = 38, ENOPROTOOPT_ = 42, EPROTONOSUPPORT_ = 43,
   ENOTSUP_ = 45, EAFNOSUPPORT_ = 47, EADDRNOTAVAIL_ = 49, ETIMEDOUT_ = 60,
-  ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ENOLCK_ = 77,
+  ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ESTALE_ = 70, ENOLCK_ = 77,
   ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, ENOATTR_ = 93, EOPNOTSUPP_ = 102,
   EOWNERDEAD_ = 105,
+  ENOTCAPABLE_ = 107,
 };
 
 // Linux errno -> Darwin errno.
@@ -133,6 +136,11 @@ Owner default_owner(const char* host_path, int fd = -1);
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
+// Shared implementation for chmod_extended(2) and fchmod_extended(2): validates path/fd
+// and sealed macOS volume, authorizes and updates owner when uid/gid are not -1 or
+// KAUTH_UID_NONE/KAUTH_GID_NONE, and updates guest mode when mode != -1 (ACLs ignored).
+int chmod_extended(const char* host_path, int fd, uint32_t uid, uint32_t gid, int32_t mode,
+                   uint32_t euid);
 // Whether mobile may not remove, rename or replace the entry at host_path, which is in an
 // installed app's directory: EACCES_ where the guest's owner and mode of its parent forbid it,
 // else 0 (also outside those directories, and, with `existing`, where there is no such entry).
@@ -142,7 +150,38 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 // On macOS, tracking a document assigns it an ID unless a safe save supplies
 // the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.
+inline constexpr uint32_t UF_IMMUTABLE_ = 0x2;
+inline constexpr uint32_t UF_COMPRESSED_ = 0x20;
 inline constexpr uint32_t UF_TRACKED_ = 0x40;
+inline constexpr uint32_t SF_DATALESS_ = 0x40000000u;
+inline constexpr char kDecmpfsAttr[] = "user.com.apple.decmpfs";
+inline constexpr char kPurgeableAttr[] = "user.idroid.purgeable";
+inline constexpr uint32_t kDecmpfsMagic = 0x636d7066u;           // 'fpmc'
+inline constexpr uint32_t kDecmpfsDatalessType = 0x80000001u;    // DATALESS_CMPFS_TYPE
+inline constexpr uint32_t kDecmpfsDatalessPkgType = 0x80000002u; // DATALESS_PKG_CMPFS_TYPE
+inline constexpr size_t kDecmpfsHdrSize = 16;
+inline constexpr size_t kDecmpfsMaxSize = 3802;                  // 0xeda (DECMPFS_MAX_SIZE)
+// APFS write generation count (ATTR_CMN_GEN_COUNT): reflects content changes (mtime + logical
+// size), excluding Linux st_ctim bumps from metadata-only operations.
+inline uint32_t write_gen_count(int64_t mtime_sec, int64_t mtime_nsec, int64_t size) {
+  uint64_t mix = static_cast<uint64_t>(mtime_sec) * 1000000007ULL ^
+                 static_cast<uint64_t>(mtime_nsec) ^
+                 (static_cast<uint64_t>(size) * 2654435761ULL);
+  uint32_t gen = static_cast<uint32_t>(mix ^ (mix >> 32));
+  return gen ? gen : 1u;
+}
+// Armed by B_ftruncate clear_dl in fileproviderd to log the next 16 VFS syscalls.
+inline std::atomic<uint32_t> g_fpd_post_trunc_left{0};
+int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len);
+// When flags contains UF_COMPRESSED_ and a valid dataless com.apple.decmpfs attribute is present,
+// synthesizes SF_DATALESS_ into *flags and (for regular type 0x80000001 files) writes the logical
+// uncompressed size into *logical_size and zeroes *alloc_blocks.
+void apply_dataless_stat(const char* host_path, int fd, bool follow, bool is_reg,
+                         uint32_t* flags, int64_t* logical_size = nullptr, int64_t* alloc_blocks = nullptr);
+// True when com.apple.decmpfs must be hidden (always, unless XATTR_SHOWCOMPRESSION is requested).
+bool is_decmpfs_hidden(const char* host_path, int fd, bool follow = true);
+// Clears UF_COMPRESSED_ and removes user.com.apple.decmpfs on a regular file after truncation.
+void clear_dataless_on_truncate(const char* host_path, int fd, bool follow = true);
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
 // The caller holds the inode stripe for the whole comparison and update.
 int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
@@ -151,6 +190,9 @@ int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t ne
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
                      uint32_t* document, bool finish = false, bool* readable = nullptr);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint32_t* document = nullptr);
+int cas_guest_flags(const char* host_path, int fd, uint32_t expected_flags,
+                    uint32_t new_flags, uint32_t* actual_flags_out, bool follow = true);
+uint32_t get_guest_docid(const char* host_path, int fd, uint64_t ino, bool follow = true);
 // The creation time (setattrlist ATTR_CMN_CRTIME), persisted in user.idroid.crtime: Linux
 // keeps no settable birth time. Safari's SandboxBroker stamps a download bundle's creation
 // date and refuses to move the finished file out without it reading back (inferred from its
@@ -176,6 +218,16 @@ extern bool g_macos_ssv;
 bool is_macos_sealed_guest_path(const char* guest_path);
 bool is_macos_sealed_host_path(const char* host_path);
 bool is_macos_sealed_fd(int fd);
+// A Mac's sealed System volume has whole-second times (its files carry the build's, with no
+// nanoseconds); the host's copies carry the time of their unpacking, nanoseconds and all.
+// secinitd keeps an app's compiled sandbox profile with the modification times of the
+// profiles it was compiled from, and compiles it again when one differs: with the host's
+// nanoseconds it did at every launch. whole_second_times drops them from a stat;
+// sealed_volume_times does that for a file of the sealed volume and leaves any other alone.
+// Applied wherever a time of such a file reaches the guest (stat, fstat, getattrlist,
+// proc_info, clonefile's copy).
+void whole_second_times(struct ::stat& st);
+void sealed_volume_times(const char* host_path, struct ::stat& st);
 // True when a write to the file must fail with EROFS: one on the sealed System volume, or on
 // an attached disk image's volume (read-only: kernel/diskimage.h).
 bool is_read_only_host_path(const char* host_path);

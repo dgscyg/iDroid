@@ -71,6 +71,7 @@ public final class SettingsActivity extends Activity {
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
     private android.graphics.drawable.Drawable revealRestoreBg;
+    private android.widget.Switch rebuildIcons;
     private Boolean padZoomShown;  // the routing the iPad switch shows, so a resume can re-read it
     private String lastMacDisplayDesc = "";
     private ImageView back;
@@ -87,6 +88,8 @@ public final class SettingsActivity extends Activity {
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
+                if (rebuildIcons != null && (IconCache.REBUILD + Device.current(this).model).equals(key)
+                        && rebuildIcons.isChecked() != prefs.getBoolean(key, false)) render();
                 if (MacTouchMode.changed(key)) refreshMacTouchIfVisible();
                 // The iPad's Panel zoom can change from the panel's own zoom button: keep the
                 // switch and its explanation in step while Settings is open.
@@ -109,6 +112,14 @@ public final class SettingsActivity extends Activity {
             if (!desc.equals(lastMacDisplayDesc)) render();
         }
     }
+
+    private static final int PICK_APNS_P12 = 0x4150;
+    private static final int PICK_FP_CRED = 0x4650;
+    private static final int APNS_P12_MIN_BYTES = 128;
+    private static final int APNS_P12_MAX_BYTES = 65536;
+    private static final int FP_CRED_BYTES = 16;
+    private static final java.util.regex.Pattern FP_SELECTOR_PATTERN =
+            java.util.regex.Pattern.compile("^[0-9a-fA-F]{8}:[0-9a-fA-F]{8}$");
 
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
@@ -144,6 +155,8 @@ public final class SettingsActivity extends Activity {
             recreate();
             return;
         }
+        if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
+                IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
                 && micEnabled != MicLink.enabled(this)) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
@@ -176,6 +189,18 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PICK_APNS_P12) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                importApnsP12(data.getData());
+            }
+            return;
+        }
+        if (request == PICK_FP_CRED) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                importFpCredential(data.getData());
+            }
+            return;
+        }
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
     }
@@ -386,6 +411,7 @@ public final class SettingsActivity extends Activity {
         if (back != null) back.setVisibility(page == Page.MAIN ? View.INVISIBLE : View.VISIBLE);
         locationDetail = lanDetail = null;
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
+        rebuildIcons = null;
         padZoomShown = null;
         switch (page) {
             case MAIN: main(); break;
@@ -1028,7 +1054,18 @@ public final class SettingsActivity extends Activity {
                     indexSetting(R.string.settings_status_room,
                             "status bar room gesture top 状态栏 顶部 留白 手势", Page.CONTROLS,
                             R.drawable.ic_ui_home_controls, purple);
+                    if (!getSharedPreferences("panel", MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) {
+                        indexSetting(R.string.settings_bottom_room,
+                                "bottom gesture room home bar 底部 手势 留白", Page.CONTROLS,
+                                R.drawable.ic_ui_home_controls, purple);
+                    }
                 }
+                indexSetting(R.string.settings_right_edge_home,
+                        "right edge back gesture home 右边缘 返回 手势 主屏幕", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_pin_screen,
+                        "pin screen lock task block gestures 固定屏幕 屏蔽手势", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.stop_on_remove,
                         "recent tasks swipe close 最近任务 划掉 关闭", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
@@ -1153,6 +1190,9 @@ public final class SettingsActivity extends Activity {
                 "text logs preview 文本 日志 预览", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
         if (ios) {
+            indexSetting(R.string.rebuild_icons,
+                    "rebuild repair icons cache wrong placeholders 重建 修复 图标 缓存", Page.SUPPORT,
+                    R.drawable.ic_ui_home_diagnostics, cyan);
             indexSetting(R.string.net_check,
                     "network check connectivity 网络 检查 联网", Page.SUPPORT,
                     R.drawable.ic_ui_home_diagnostics, cyan);
@@ -1550,6 +1590,32 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(MainActivity.STATUS_ROOM, checked).apply();
                         button.post(this::render);
                     });
+            if (!on) {
+                boolean bottomRoom = prefs.getBoolean(MainActivity.BOTTOM_ROOM, false);
+                ui.switchRow(g, getString(R.string.settings_bottom_room),
+                        getString(bottomRoom ? R.string.settings_bottom_room_on : R.string.settings_bottom_room_off),
+                        bottomRoom, (button, checked) -> {
+                            prefs.edit().putBoolean(MainActivity.BOTTOM_ROOM, checked).apply();
+                            button.post(this::render);
+                        });
+            }
+        }
+        if (current == Device.PHONE) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean rightHome = prefs.getBoolean(MainActivity.RIGHT_EDGE_HOME, false);
+            ui.switchRow(g, getString(R.string.settings_right_edge_home),
+                    getString(rightHome ? R.string.settings_right_edge_home_on : R.string.settings_right_edge_home_off),
+                    rightHome, (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.RIGHT_EDGE_HOME, checked).apply();
+                        button.post(this::render);
+                    });
+            boolean pinScreen = prefs.getBoolean(MainActivity.PIN_SCREEN, false);
+            ui.switchRow(g, getString(R.string.settings_pin_screen),
+                    getString(pinScreen ? R.string.settings_pin_screen_on : R.string.settings_pin_screen_off),
+                    pinScreen, (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.PIN_SCREEN, checked).apply();
+                        button.post(this::render);
+                    });
         }
         if (current == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -1646,6 +1712,21 @@ public final class SettingsActivity extends Activity {
             ui.row(priv, getString(R.string.settings_privilege), privilegeStatusText(),
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
         }
+        if (current.ios()) {
+            java.io.File guestRoot = new java.io.File(Kernel.home(this), "root");
+            LinearLayout store = group(getString(R.string.store_section));
+            boolean hasP12 = hasApnsIdentity(guestRoot);
+            row(store, getString(R.string.store_apns_import),
+                    getString(hasP12 ? R.string.store_apns_status_ok : R.string.store_apns_status_missing),
+                    v -> pickDocument(PICK_APNS_P12));
+            int credCount = countFairPlayCreds(guestRoot);
+            String credStatus = credCount == 0 ? getString(R.string.store_cred_status_missing)
+                    : credCount == 1 ? getString(R.string.store_cred_status_one)
+                    : getString(R.string.store_cred_status_ok, credCount);
+            row(store, getString(R.string.store_cred_import), credStatus,
+                    v -> pickDocument(PICK_FP_CRED));
+            ui.footer(store, getString(R.string.store_footer));
+        }
         g = group(null);
         if (current.ios())
             locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
@@ -1675,9 +1756,15 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.logs_text), getString(R.string.logs_text_detail), v -> previewLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         g = group(getString(R.string.settings_developer_diagnostics));
-        if (current.ios())
+        if (current.ios()) {
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String key = IconCache.REBUILD + current.model;
+            rebuildIcons = ui.switchRow(g, getString(R.string.rebuild_icons), getString(R.string.rebuild_icons_detail),
+                    prefs.getBoolean(key, false),
+                    (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
+        }
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())
@@ -1743,6 +1830,171 @@ public final class SettingsActivity extends Activity {
             HostPrivilege.setMode(this, modes[which], true);
             render();
         });
+    }
+
+    private void pickDocument(int requestCode) {
+        android.content.Intent pick = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                .setType("*/*");
+        try {
+            startActivityForResult(pick, requestCode);
+        } catch (android.content.ActivityNotFoundException e) {
+            android.widget.Toast.makeText(this, R.string.ipa_no_picker, android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void importApnsP12(android.net.Uri uri) {
+        byte[] bytes;
+        try {
+            bytes = readUriBytes(uri, APNS_P12_MAX_BYTES);
+        } catch (IOException | SecurityException e) {
+            android.widget.Toast.makeText(this, getString(R.string.store_import_failed, e.getMessage()),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (bytes == null || bytes.length < APNS_P12_MIN_BYTES || bytes.length > APNS_P12_MAX_BYTES) {
+            android.widget.Toast.makeText(this, R.string.store_apns_invalid, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        java.io.File guestRoot = new java.io.File(Kernel.home(this), "root");
+        java.io.File primary = new java.io.File(guestRoot, "private/var/hakios_sapd/apns_identity.p12");
+        java.io.File fallback = new java.io.File(guestRoot, "private/var/mobile/Library/ApplePushService/apns_identity.p12");
+        try {
+            writeAtomic(primary, bytes, 0600);
+            writeAtomic(fallback, bytes, 0600);
+        } catch (IOException e) {
+            android.widget.Toast.makeText(this, getString(R.string.store_import_failed, e.getMessage()),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        render();
+        android.widget.Toast.makeText(this, R.string.store_apns_imported, android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    private void importFpCredential(android.net.Uri uri) {
+        byte[] bytes;
+        try {
+            bytes = readUriBytes(uri, FP_CRED_BYTES);
+        } catch (IOException | SecurityException e) {
+            android.widget.Toast.makeText(this, getString(R.string.store_import_failed, e.getMessage()),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (bytes == null || bytes.length != FP_CRED_BYTES) {
+            android.widget.Toast.makeText(this, R.string.store_cred_invalid, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(4), dp(4), dp(4), 0);
+        int fieldPad = dp(14);
+        EditText input = new EditText(this);
+        input.setHint(R.string.store_cred_selector_hint);
+        input.setHintTextColor(GREY);
+        input.setTextColor(WHITE);
+        input.setTypeface(Typeface.MONOSPACE);
+        input.setBackgroundResource(R.drawable.dialog_input_bg);
+        input.setPadding(fieldPad, dp(12), fieldPad, dp(12));
+        input.setSingleLine();
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        box.addView(input);
+
+        Dialogs.Modal dialog = Dialogs.builder(this)
+                .setTitle(R.string.store_cred_selector_title)
+                .setMessage(R.string.store_cred_selector_message)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String sel = input.getText() == null ? "" : input.getText().toString().trim();
+            if (!FP_SELECTOR_PATTERN.matcher(sel).matches()) {
+                input.setError(getString(R.string.store_cred_selector_invalid));
+                return;
+            }
+            String filename = sel.toLowerCase(java.util.Locale.ROOT).replace(':', '_') + ".cred";
+            java.io.File guestRoot = new java.io.File(Kernel.home(this), "root");
+            java.io.File fairplayDir = new java.io.File(guestRoot, "private/var/hakios/fairplay");
+            java.io.File credFile = new java.io.File(fairplayDir, filename);
+            java.io.File armedFile = new java.io.File(guestRoot, "private/var/containers/Bundle/Application/.rw_fpdec_armed");
+            try {
+                if (!fairplayDir.isDirectory() && !fairplayDir.mkdirs()) {
+                    throw new IOException("cannot create " + fairplayDir);
+                }
+                try {
+                    android.system.Os.chmod(fairplayDir.getPath(), 0700);
+                } catch (android.system.ErrnoException ignored) { }
+                writeAtomic(credFile, bytes, 0600);
+                writeAtomic(armedFile, "1\n".getBytes(java.nio.charset.StandardCharsets.UTF_8), 0644);
+            } catch (IOException e) {
+                android.widget.Toast.makeText(this, getString(R.string.store_import_failed, e.getMessage()),
+                        android.widget.Toast.LENGTH_LONG).show();
+                return;
+            }
+            dialog.dismiss();
+            render();
+            android.widget.Toast.makeText(this, getString(R.string.store_cred_imported, filename),
+                    android.widget.Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private static boolean hasApnsIdentity(java.io.File guestRoot) {
+        return new java.io.File(guestRoot, "private/var/hakios_sapd/apns_identity.p12").isFile()
+                || new java.io.File(guestRoot, "private/var/mobile/Library/ApplePushService/apns_identity.p12").isFile();
+    }
+
+    private static int countFairPlayCreds(java.io.File guestRoot) {
+        java.io.File dir = new java.io.File(guestRoot, "private/var/hakios/fairplay");
+        java.io.File[] files = dir.listFiles();
+        if (files == null) return 0;
+        int count = 0;
+        for (java.io.File f : files) {
+            if (!f.isFile()) continue;
+            String name = f.getName();
+            if (name.startsWith(".") || name.endsWith(".tmp")) continue;
+            if (name.toLowerCase(java.util.Locale.ROOT).endsWith(".cred")) count++;
+        }
+        return count;
+    }
+
+    private byte[] readUriBytes(android.net.Uri uri, int maxBytes) throws IOException {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("cannot open selection");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            for (int n; (n = in.read(buf)) > 0; ) {
+                total += n;
+                if (total > maxBytes) return null;
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private static void writeAtomic(java.io.File target, byte[] data, int mode) throws IOException {
+        java.io.File parent = target.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            throw new IOException("cannot create " + parent);
+        }
+        java.io.File tmp = new java.io.File(parent, "." + target.getName() + ".tmp");
+        try {
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                out.write(data);
+                out.getFD().sync();
+            }
+            try {
+                android.system.Os.chmod(tmp.getPath(), mode);
+            } catch (android.system.ErrnoException e) {
+                throw new IOException("chmod failed for " + target.getName(), e);
+            }
+            if (!tmp.renameTo(target)) {
+                throw new IOException("cannot put " + target + " in place");
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete();
+        }
     }
 
     /** Inline three-way theme control: System, Light, Dark. */
@@ -3200,6 +3452,8 @@ public final class SettingsActivity extends Activity {
                 .append(cpu.emulated == null ? "" : ", in software: " + cpu.emulated).append('\n');
         s.append("- Setup: ").append(Setup.needed(c) ? "not done" : "done")
                 .append(", firmware ").append(Kernel.hasFirmware(c) ? "installed" : "not installed").append('\n');
+        if (Build.VERSION.SDK_INT >= 31)
+            s.append("- Child process limit: ").append(Setup.phantomSummary(c)).append('\n');
         return s.toString();
     }
 
