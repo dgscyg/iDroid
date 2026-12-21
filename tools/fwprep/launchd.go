@@ -406,7 +406,6 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.amsaccountsd",
 	"com.apple.amsengagementd",
 	"com.apple.jetpackassetd",
-	"com.apple.passd",
 	"com.apple.intelligentroutingd",
 	"com.apple.generativeexperiencesd",
 	"com.apple.duetexpertd",
