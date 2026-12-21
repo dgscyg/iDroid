@@ -67,7 +67,7 @@ jobs:
       # key as a changed one is. Not scripts/gpu-sources.sh: a change to it changes no source.
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
+          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-store.sh scripts/build-location.sh scripts/build-gpu.sh \
             gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle .github/workflows/apk.yml)
@@ -104,9 +104,10 @@ jobs:
             build/gpu/bundle-mac/reims-graphics.bundle
           key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
 
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
+      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and location daemon
         run: |
           scripts/build-camera.sh
+          scripts/build-airplay.sh
           scripts/build-audio.sh
           scripts/build-gamepad.sh
           scripts/build-installer.sh
@@ -131,7 +132,7 @@ jobs:
       - name: Pack
         run: |
           mkdir -p build/ios
-          tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
+          tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
             guest-store guest-location \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
@@ -269,7 +270,7 @@ jobs:
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
+      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u

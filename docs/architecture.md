@@ -72,7 +72,18 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    (`-ldar`, `-nopauth`, `-nolse2`) as soon as it finishes writing that file. This avoids reading
    several GB back from storage. The cache step then uses the main file's UUID to select
    and apply the patches defined in `tools/fwprep/cache.go`. The standalone `fwprep cache`
-   still does all of this on an extracted directory.
+   still does all of this on an extracted directory. Each executable mapping's
+   `idroid-tsd-<address>` file identifies the original `TPIDRRO_EL0` reads by address
+   and destination register. At load time ikernel redirects those reads to the current
+   thread's `ThreadHost::tsd`, leaving other moves from `x18` alone. It groups nearby
+   indexed patches into private, executable file mappings so fork can skip copying
+   page table entries for those pages. The `proc_info` region-path queries still
+   report the original subcache path and offset. The Mach region queries report
+   host mapping offsets. When executable memfds are unavailable or the file size
+   limit is too low, the loader patches individual pages instead. An older cache has
+   lost that distinction, so the loader only looks for those moves in the pure text
+   of libSystem components and the Objective-C runtime. Incremental cache patches
+   leave existing indexes intact.
 4. **IOKit registry (`fwprep registry`).** Compiles the device tree into
    `System/Library/Caches/idroid/registry.bin`. The app refreshes older registries at boot.
    For local IPSW installs without a retained tree, fwprep updates the battery and motion
@@ -247,6 +258,13 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   Each service has one event queue owner. Matching iterators retain the generation
   of each device so a delayed termination still identifies the departing device.
   Detaching discards undelivered input and releases controls already sent to the reader.
+- **CarPlay touch input.** On an iPhone guest, `airplayd` can register one AirPlay
+  touchscreen through `IOHIDResource`. A separate digitizer in `backboardd` publishes
+  the receiver's `displayUUID` and keeps its contacts apart from the built-in panel.
+  The supported layout is the two-contact, 12-byte report in
+  [carplay_touch.h](../kernel/carplay_touch.h). Reconnecting invalidates the old
+  producer. A late report or close cannot affect the new session. This input path
+  does not start CarPlay services or set up a receiver connection.
 - **External keyboards.** Only connected keyboards publish HID services. The panel sends
   all eight slots on connection, including empty slots for devices unplugged during boot.
   On removal, held keys are released on the old queue before the service terminates.
@@ -582,6 +600,17 @@ the app's network access:
   as the file can outlive the panel. A change of the route (its availability or
   the source address it selects) makes all their results unread again. Duplicates surviving a fork share the client and
   flow tables with the parent, along with the descriptor's readiness.
+- The process that adds an NECP client may hand it to another by its id, as `airplayd` hands
+  the screen's stream to `avconferenced`: the parameters are kept in a table shared by all
+  processes (`necp-offers`) until one claims the client or its creator removes it. The
+  creator's descriptor loses the claimed client, and the readiness of its unread result, at
+  its next call on that descriptor or within three seconds; on XNU it does at once.
+- A control message that Linux has no counterpart for does not fail a UDP send, as on XNU: the
+  datagram goes without it. `Network.framework` sets `SO_TRAFFIC_CLASS` this way on each
+  packet of a video stream.
+- A socket's low-water marks (`SO_SNDLOWAT`, `SO_RCVLOWAT`) are kept as XNU keeps them, at
+  most the buffer's size. Linux refuses to set the send mark, which `Network.framework` sets to
+  a datagram's size when the datagram would block, before it waits to send it again.
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
@@ -673,8 +702,10 @@ and malformed names. A standalone guest does not run the system daemons.
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
+| `guest/airplay/` | hardware HEVC encoder for screen mirroring to an AirPlay receiver ([guest/airplay/README.md](../guest/airplay/README.md), `scripts/build-airplay.sh`) |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
+| `guest/gamepad/` | GameController HID feedback plugin (haptics, lights, sensors) (`scripts/build-gamepad.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |

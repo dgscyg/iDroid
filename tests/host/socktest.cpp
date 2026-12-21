@@ -44,6 +44,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/threads.h"
+#include "../../kernel/tcp_endpoints.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
@@ -122,6 +123,9 @@ namespace proc {
 void* shared_slot(const char* name, size_t size) {
   // The first listener binds before fork, as the kernel creates its shared slots before fork.
   static void* slot = mmap(nullptr, sizeof(shm::Lock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  // NECP clients handed to another process (none here).
+  static void* offers = mmap(nullptr, 72 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (!strcmp(name, "necp-offers") && offers != MAP_FAILED && size <= 72 * 1024) return offers;
   if (slot == MAP_FAILED || strcmp(name, "loopback") || size != sizeof(shm::Lock)) abort();
   return slot;
 }
@@ -131,6 +135,7 @@ Cred& cred() {
 }
 int32_t self_pid() { return 10; }
 int32_t guest_pid_of(int32_t host_pid) { return host_pid == getpid() ? self_pid() : -1; }
+int32_t host_pid_of(int32_t pid) { return pid == self_pid() ? getpid() : -1; }
 uint64_t start_abstime_of(int32_t) { return 500; }
 int snapshot_net(NetSnapshot* out, int max_out) {
   if (!out || max_out < 1) return 0;
@@ -150,6 +155,7 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 
 namespace idroid::trap {
 static int pending_receiver = -1;
+bool entitlement(const char*, const char*, char*, size_t) { return false; }
 bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
@@ -872,6 +878,9 @@ int main() {
   rights_control_truncation();
   socket_buffer_sizes();
 
+  // Exercise the Mac socket snapshots with a private table.
+  static tcp_endpoints::Bucket buckets[tcp_endpoints::kBuckets]{};
+  tcp_endpoints::buckets = buckets;
   // A listener on the loopback and one connection to it.
   trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
   int listener = static_cast<int>(r.v0);
@@ -906,7 +915,23 @@ int main() {
   check("recv(MSG_OOB) returns the urgent byte",
         r.err == 0 && r.v0 == 1 && *P<char>(kData) == urgent);
 
+  struct stat socket_id{};
+  tcp_endpoints::Tuple tuple{};
+  check("connected TCP snapshot", !fstat(client, &socket_id) && tcp_endpoints::lookup(socket_id, tuple) &&
+        tuple.state == 4 && tuple.remote_port == port);
+  int alias = dup(client);
+  check("replace a duplicate with the listener", alias >= 0 && dup2(listener, alias) == alias);
+  tcp_endpoints::disconnected(alias, socket_id);
+  check("reused fd keeps original snapshot intact", tcp_endpoints::lookup(socket_id, tuple));
+  close(alias);
+  linger reset{1, 0};
+  check("request a peer reset", !setsockopt(server, SOL_SOCKET, SO_LINGER, &reset, sizeof reset));
   close(server);
+  pollfd ready{client, POLLIN, 0};
+  check("peer reset received", poll(&ready, 1, 1000) == 1 && (ready.revents & POLLERR));
+  tcp_endpoints::connected(client);
+  check("no stale TCP snapshot after reset", !tcp_endpoints::lookup(socket_id, tuple));
+  tcp_endpoints::buckets = nullptr;
   close(client);
   close(listener);
 

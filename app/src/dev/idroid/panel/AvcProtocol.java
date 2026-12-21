@@ -36,6 +36,12 @@ final class AvcProtocol {
         return table;
     }
 
+    // Direct slices start at the crop and the destination is writable, with
+    // the given byte offset from the first luma sample to the Cb/Cr plane.
+    static native boolean packNative(ByteBuffer dst, int offset, ByteBuffer y, int yRow,
+                                     ByteBuffer u, int uRow, ByteBuffer v, int vRow,
+                                     int width, int height, boolean tenBit, boolean fullRange);
+
     // P010's Cb plane is interleaved Cb/Cr, but its view can end at the last Cb.
     // Read the last pair's Cr from its own view. No row padding crosses the wire.
     void packP010(byte[] dst, ByteBuffer y, int yRow, ByteBuffer u, int uRow,
@@ -153,6 +159,47 @@ final class AvcProtocol {
         if (b.length < 4 || (b[0] & 255) != 0x81 || (b[1] & 0xe0) != 0 || (b[2] & 0x3c) != 0x0c)
             throw new IOException("Unsupported av1C");
         return (b[2] & 0x40) != 0;
+    }
+
+    // Camera mode 8 sends one raw SPS and one raw PPS to the guest. MediaCodec
+    // can put both in csd-0, so leave the buffer intact for a second lookup.
+    // H.264 Annex B: start codes and trailing zero bytes are outside each NAL.
+    static byte[] encoderParameterSet(ByteBuffer data, int type) throws IOException {
+        if (data == null) throw new IOException("Missing AVC configuration");
+        int pos = data.position(), end = data.limit();
+        int previous = 0;
+        byte[] result = null;
+        while (pos < end) {
+            int prefix = pos;
+            while (pos < end && data.get(pos) == 0) ++pos;
+            if (pos - prefix < 2 || pos == end || data.get(pos) != 1)
+                throw new IOException("Expected Annex B parameter set");
+            ++pos;
+            int start = pos, zeros = 0;
+            while (pos < end) {
+                byte b = data.get(pos);
+                if (b == 1 && zeros >= 2) break;
+                zeros = b == 0 ? zeros + 1 : 0;
+                ++pos;
+            }
+            int size = pos - zeros - start;
+            if (size < 2 || size > 65535) throw new IOException("Bad AVC parameter size");
+            int header = data.get(start) & 255, nal = header & 31;
+            // The guest accepts a single pair. Do not silently pick from multiple sets.
+            if ((header & 0x80) != 0 || (header & 0x60) == 0 || (nal != 7 && nal != 8) || nal <= previous)
+                throw new IOException("Unexpected AVC parameter set");
+            previous = nal;
+            if (nal == type) {
+                result = new byte[size];
+                ByteBuffer view = data.duplicate();
+                view.position(start);
+                view.get(result);
+            }
+            if (pos == end) break;
+            pos -= zeros;
+        }
+        if (result == null) throw new IOException("Missing AVC parameter set " + type);
+        return result;
     }
 
     // Only the parameter sets arrive without Annex B start codes.

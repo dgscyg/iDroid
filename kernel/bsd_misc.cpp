@@ -475,6 +475,17 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_pid_shutdown_sockets:
       *out = Sys::ok(0);
       return true;
+    case B_audit: {
+      // (record, length): a user-space audit record, which shutdown, login and sudo commit
+      // with au_close(). No audit trail is kept here, so the record is discarded as XNU
+      // discards it while auditing is off; the checks are XNU's: the superuser only, and a
+      // record no longer than MAX_AUDIT_RECORD_SIZE. ENOSYS made shutdown(8) stop on
+      // "Audit Error: au_close() failed" before it asked launchd to restart.
+      if (proc::cred().euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
+      if (a[1] > 32767 /*MAX_AUDIT_RECORD_SIZE*/) { *out = Sys::fail(d::EINVAL_); return true; }
+      *out = Sys::ok(0);
+      return true;
+    }
     case B_auditon: {
       // (cmd, data, length)
       const int32_t cmd = static_cast<int32_t>(a[0]);
@@ -873,10 +884,12 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_setrlimit:
       *out = Sys::ok();
       return true;
-    case B_sigpending:
-      if (a[0]) memset(gp<uint8_t>(a[0]), 0, 4);
+    case B_sigpending: {
+      const uint32_t pending = guest_sigpending(c.th);
+      if (!copy_out(a[0], &pending, sizeof pending)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
+    }
     case B_task_read_for_pid: {
       // sysmond needs task_info, not a task control port.
       auto fail = [&](int err) {
