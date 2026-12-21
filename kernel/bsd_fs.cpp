@@ -632,10 +632,30 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
         if (errno == EINTR) continue;
         // (not across these file systems, or not this kernel): by hand
         auto& buf = scratch.data;
-        ssize_t r;
-        while ((r = read(in, buf, sizeof buf)) > 0)
-          if (write(out, buf, static_cast<size_t>(r)) != r) { e = d::err(errno); break; }
-        if (r < 0) e = d::err(errno);
+        for (;;) {
+          ssize_t r = read(in, buf, sizeof buf);
+          if (r < 0) {
+            if (errno == EINTR) continue;
+            e = d::err(errno);
+            break;
+          }
+          if (r == 0) break;
+          ssize_t off = 0;
+          while (off < r) {
+            ssize_t w = write(out, buf + off, static_cast<size_t>(r - off));
+            if (w < 0) {
+              if (errno == EINTR) continue;
+              e = d::err(errno);
+              break;
+            }
+            if (w == 0) {
+              e = d::EIO_;
+              break;
+            }
+            off += w;
+          }
+          if (e) break;
+        }
         break;
       }
     }
@@ -900,24 +920,38 @@ bool has_sync_root_xattr(const char* host_path, int fd, bool follow = false) {
   return v != 0;
 }
 
-constexpr const char kPurgeableXattr[] = "user.idroid.purgeable";
+struct PurgeableRecord {
+  uint64_t mark;
+  uint64_t syncroot;
+};
 
-bool read_purgeable_xattr(const char* host_path, int fd, bool follow, uint64_t* out,
-                          bool* absent = nullptr) {
-  if (out) *out = 0;
+bool read_purgeable_xattr(const char* host_path, int fd, bool follow, uint64_t* mark_out,
+                          uint64_t* syncroot_out = nullptr, bool* absent = nullptr) {
+  if (mark_out) *mark_out = 0;
+  if (syncroot_out) *syncroot_out = 0;
   if (absent) *absent = false;
-  uint64_t v = 0;
-  ssize_t r = fd >= 0 ? fs_fd_getxattr(fd, kPurgeableXattr, &v, sizeof v)
-            : follow  ? getxattr(host_path, kPurgeableXattr, &v, sizeof v)
-                      : lgetxattr(host_path, kPurgeableXattr, &v, sizeof v);
-  if (r == static_cast<ssize_t>(sizeof v)) {
-    if (out) *out = v;
+  PurgeableRecord rec{};
+  ssize_t r = fd >= 0 ? fs_fd_getxattr(fd, d::kPurgeableAttr, &rec, sizeof rec)
+            : follow  ? getxattr(host_path, d::kPurgeableAttr, &rec, sizeof rec)
+                      : lgetxattr(host_path, d::kPurgeableAttr, &rec, sizeof rec);
+  if (r == static_cast<ssize_t>(sizeof rec)) {
+    if (mark_out) *mark_out = rec.mark;
+    if (syncroot_out) *syncroot_out = rec.syncroot;
+    return true;
+  }
+  if (r == static_cast<ssize_t>(sizeof(uint64_t))) {
+    if (mark_out) *mark_out = rec.mark;
     return true;
   }
   if (r < 0 && (errno == ENODATA || errno == ENOENT)) {
     if (absent) *absent = true;
   }
   return false;
+}
+
+uint64_t format_purgeable_flags(uint64_t mark, uint64_t syncroot) {
+  const uint64_t low = mark & 0xffffull;
+  return low ? (low | (syncroot ? 0x4000ull : 0ull)) : 0ull;
 }
 
 uint64_t find_sync_root_inode(const char* guest_path, bool include_self = true) {
@@ -1212,13 +1246,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
       case 0x40000: o.put32(flags); break;
       case 0x80000: {
-        // APFS write generation count reflects content changes, not metadata-only
-        // updates (xattr/chmod/chflags/fsctl) that bump Linux st_ctim.
-        uint64_t mix = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000007ULL ^
-                       static_cast<uint64_t>(st.st_mtim.tv_nsec) ^
-                       (static_cast<uint64_t>(st.st_size) * 2654435761ULL);
-        uint32_t gen = static_cast<uint32_t>(mix ^ (mix >> 32));
-        last_gen = gen ? gen : 1u;
+        last_gen = d::write_gen_count(st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_size);
         o.put32(last_gen);
         break;
       }
@@ -1439,10 +1467,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x200: { // ATTR_CMNEXT_EXT_FLAGS
           uint64_t ef = (is_dir && has_sync_root_xattr(host_path, fd, !nofollow)) ? 0x4ull /*EF_IS_SYNC_ROOT*/ : 0ull;
           if (!is_dir && S_ISREG(st.st_mode)) {
-            uint64_t pf = 0;
+            uint64_t mark = 0;
             bool absent = false;
-            if (read_purgeable_xattr(host_path, fd, !nofollow, &pf, &absent)) {
-              if (pf != 0) ef |= 0x8ull; /*EF_IS_PURGEABLE*/
+            if (read_purgeable_xattr(host_path, fd, !nofollow, &mark, nullptr, &absent)) {
+              if ((mark & 0xffffull) != 0) ef |= 0x8ull; /*EF_IS_PURGEABLE*/
             } else if (absent && st.st_size > 0 && !(flags & d::SF_DATALESS_) &&
                        guest_path &&
                        std::string_view(guest_path).starts_with("/private/var/") &&
@@ -3064,6 +3092,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n != B_rename;
       int64_t fd1 = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, fd2 = isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_;
       uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : 0;
+      auto log_fpd_rn_err = [&](const char* stage, int err) {
+        if (!std::string_view(g_exe_path).ends_with("/fileproviderd")) return;
+        static std::atomic<uint32_t> n_fpd_rn_err{0};
+        if (n_fpd_rn_err.load(std::memory_order_relaxed) < 16u &&
+            n_fpd_rn_err.fetch_add(1, std::memory_order_relaxed) < 16u) {
+          logf("ikernel: fpd rename early_err stage=%s fl=%#x fd1=%lld fd2=%lld err=%d",
+               stage, fl, static_cast<long long>(fd1), static_cast<long long>(fd2), err);
+        }
+      };
       // RENAME_NOFOLLOW_ANY 0x10, as FSOPT_NOFOLLOW_ANY answers above: the resolver stops at
       // the first link in the middle of either path.
       const bool no_links = (fl & 0x10) != 0;
@@ -3071,26 +3108,37 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // A flag renameatx_np does not have is EINVAL before either path is looked at:
       // RENAME_SECLUDE 0x1, RENAME_SWAP 0x2, RENAME_EXCL 0x4, RENAME_NOFOLLOW_ANY 0x10 and
       // RENAME_RESOLVE_BENEATH 0x20 are all there are (0x8 is reserved, and refused).
-      if (fl & ~0x37u) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (fl & ~0x37u) { log_fpd_rn_err("flags", d::EINVAL_); *out = Sys::fail(d::EINVAL_); return true; }
       const uint64_t p1 = a[isat ? 1 : 0], p2 = a[isat ? 3 : 1];
       if (beneath) {
         if ((e = copy_in_path(p1, gpath)) || (e = resolve_beneath(fd1, gpath, false, no_links, hp)) ||
             (e = copy_in_path(p2, gpath)) || (e = resolve_beneath(fd2, gpath, false, no_links, hp2))) {
+          log_fpd_rn_err("beneath", e);
           *out = Sys::fail(e);
           return true;
         }
       } else if ((e = at(fd1, p1, false, hp, nullptr, no_links)) ||
                  (e = at(fd2, p2, false, hp2, nullptr, no_links))) {
+        log_fpd_rn_err("at", e);
         *out = Sys::fail(e);
         return true;
       }
       if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
+        log_fpd_rn_err("sandbox", d::EPERM_);
         *out = Sys::fail(d::EPERM_);
         return true;
       }
       VolumePlaces places(hp, hp2);  // the destination's entry made; with RENAME_SWAP the source's too
-      if (d::is_read_only_host_path(hp) || d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
-      if ((e = d::app_bundle_denies_rename(hp, hp2, proc::cred().euid, proc::cred().egid))) { *out = Sys::fail(e); return true; }
+      if (d::is_read_only_host_path(hp) || d::is_read_only_host_path(hp2)) {
+        log_fpd_rn_err("rofs", d::EROFS_);
+        *out = Sys::fail(d::EROFS_);
+        return true;
+      }
+      if ((e = d::app_bundle_denies_rename(hp, hp2, proc::cred().euid, proc::cred().egid))) {
+        log_fpd_rn_err("bundle", e);
+        *out = Sys::fail(e);
+        return true;
+      }
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~(0x6u | 0x10u | 0x20u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
@@ -3306,6 +3354,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
               logf("ikernel: ftruncate clear_dl exe=%s fd=%d ino=%llu before_sz=%lld len=%lld fl=%#x",
                    base, fd, static_cast<unsigned long long>(st.st_ino),
                    static_cast<long long>(before_sz), static_cast<long long>(a[1]), fl_before);
+            }
+            if (std::string_view(g_exe_path).ends_with("/fileproviderd")) {
+              static std::atomic<uint32_t> n_arm{0};
+              if (n_arm.load(std::memory_order_relaxed) < 2u &&
+                  n_arm.fetch_add(1, std::memory_order_relaxed) < 2u) {
+                d::g_fpd_post_trunc_left.store(16u, std::memory_order_relaxed);
+              }
             }
           }
         }
@@ -4267,7 +4322,9 @@ static int restore_timestamps(const char* hp, int fd, const char* proc, bool fol
 // mark UF_COMPRESSED and truncate regular-file data blocks so stat synthesizes SF_DATALESS
 // with the stored logical size and st_blocks == 0.
 [[gnu::noinline]] Sys finalize_dataless_cmpfs_evict(const char* hp, int fd, const struct stat& st,
-                                                    bool follow, const char* tag) {
+                                                    bool follow, const char* tag,
+                                                    uint64_t* bytes_freed_out = nullptr) {
+  if (bytes_freed_out) *bytes_freed_out = 0;
   if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
 
@@ -4311,7 +4368,9 @@ static int restore_timestamps(const char* hp, int fd, const char* proc, bool fol
   }
 
   int tr = 0, ut = 0;
+  uint64_t freed = 0;
   if (S_ISREG(cur_st.st_mode) && cur_st.st_size > 0) {
+    freed = static_cast<uint64_t>(cur_st.st_blocks) * 512ull;
     tr = fd >= 0 ? ftruncate(fd, 0) : truncate(hp, 0);
     if (tr != 0 && fd >= 0 && (errno == EBADF || errno == EINVAL)) tr = truncate(proc, 0);
     if (tr != 0) {
@@ -4342,13 +4401,18 @@ static int restore_timestamps(const char* hp, int fd, const char* proc, bool fol
     // and trigger a false pending-upload state in fileproviderd.
     ut = restore_timestamps(hp, fd, proc, follow, cur_st);
   }
+  (void)(fd >= 0 ? fs_fd_removexattr(fd, d::kPurgeableAttr)
+                 : (follow ? removexattr(hp, d::kPurgeableAttr)
+                           : lremovexattr(hp, d::kPurgeableAttr)));
+  if (bytes_freed_out) *bytes_freed_out = freed;
 
   if (tag) {
     static std::atomic<uint32_t> n_ev{0};
     if (n_ev.fetch_add(1, std::memory_order_relaxed) < 16u) {
-      logf("ikernel: %s fsctl 0xc0204a5f evict ino=%llu old_sz=%lld xlen=%zd fl=%#x->%#x tr=%d ut=%d",
+      logf("ikernel: %s fsctl 0xc0204a5f evict ino=%llu old_sz=%lld freed=%llu xlen=%zd fl=%#x->%#x tr=%d ut=%d",
            tag, static_cast<unsigned long long>(cur_st.st_ino),
-           static_cast<long long>(cur_st.st_size), xlen, cur, next, tr, ut);
+           static_cast<long long>(cur_st.st_size), static_cast<unsigned long long>(freed),
+           xlen, cur, next, tr, ut);
     }
   }
   return Sys::ok();
@@ -4431,21 +4495,47 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0xc0184a4fu:  // APFSIOC_UPDATE_PURGENCY_RESTORE
     case 0xc0304a6fu:  // APFSIOC_SET_PURGEABLE_EXT
     case 0x40084a47u:  // APFSIOC_GET_PURGEABLE_FILE_FLAGS
-    case 0x40104a7bu:  // APFSIOC_GET_PURGEABLE_FILE_FLAGS_EXT
-    case 0x40304a6du:  // APFSIOC_GET_PURGEABLE_STATS
+    case 0x40104a7bu:  // APFSIOC_GET_PRISTINE
+    case 0x40304a6du:  // APFSIOC_GET_PURGEABLE_INFO
     case 0xc0e84a70u:  // APFSIOC_GET_PURGEABLE_STATS_EXT
     case 0xc0084a5eu:  // APFSIOC_REVOKE_CHILDREN
     case 0x80204a4cu:  // unverified APFS fsctl (_IOW('J', 76, 32))
     case 0xc0204a45u:  // unverified APFS fsctl (_IOWR('J', 69, 32))
-    case 0xc0204a5fu:  // unverified APFS fsctl (_IOWR('J', 95, 32))
+    case 0xc0204a5fu:  // APFSIOC_PURGE_SINGLE_FILE (_IOWR('J', 95, 32))
     case kCasBsdFlags:   // FSIOC_CAS_BSDFLAGS
       break;
     case 0x80104102u:  // FSIOC_SET_PACKAGE_EXTS
       return Sys::ok();
+    case 0xc0044115u: {  // FSIOC_FD_ONLY_OPEN_ONCE (_IOWR('A', 21, uint32_t))
+      if (n != B_ffsctl) return Sys::fail(d::EINVAL_);
+      struct stat ost{};
+      if (fstat(static_cast<int>(a[0]), &ost) != 0) return Sys::fail(d::err(errno));
+      if (int e = check_buf(4)) return Sys::fail(e);
+      return Sys::ok();
+    }
     default: {
       Sys apfs_out;
       if (apfs_fsctl(n == B_ffsctl ? static_cast<int>(a[0]) : -1, a[0], req, a[2], a[3], &apfs_out))
         return apfs_out;
+      if (std::string_view(g_exe_path).ends_with("/fileproviderd")) {
+        static std::atomic<uint32_t> n_fpd_def{0};
+        if (n_fpd_def.load(std::memory_order_relaxed) < 24u &&
+            n_fpd_def.fetch_add(1, std::memory_order_relaxed) < 24u) {
+          struct stat dst{};
+          int dfd = n == B_ffsctl ? static_cast<int>(a[0]) : -1;
+          if (dfd >= 0) (void)fstat(dfd, &dst);
+          uint64_t dw[4] = {};
+          if (data && len) {
+            size_t nb = std::min<size_t>(len, sizeof dw);
+            (void)copy_in(dw, data, nb);
+          }
+          logf("ikernel: fpd fsctl default %s req=%#x ('%c' %u %uB) fd=%d ino=%llu w=%#llx,%#llx,%#llx,%#llx",
+               bsd_name(n), req, static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len,
+               dfd, static_cast<unsigned long long>(dst.st_ino),
+               static_cast<unsigned long long>(dw[0]), static_cast<unsigned long long>(dw[1]),
+               static_cast<unsigned long long>(dw[2]), static_cast<unsigned long long>(dw[3]));
+        }
+      }
       const bool pure_ior = (req & 0xc0000000u) == 0x40000000u;
       ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): %s", bsd_name(n), req,
            static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len, pure_ior ? "zeroes" : "kept");
@@ -4525,23 +4615,27 @@ Sys fsctl_call(int n, const uint64_t* a) {
       memcpy(gp<uint8_t>(data), &root_id, 8);
       return Sys::ok();
     }
-    case 0xc0284a20u: {  // APFSIOC_GET_DIR_STATS
+    case 0xc0284a20u: {  // APFSIOC_GET_DIR_STATS (_IOWR('J', 32, 40))
       if (int e = check_buf(40)) return Sys::fail(e);
+      uint64_t in_w[5] = {};
+      if (!copy_in(in_w, data, sizeof in_w)) return Sys::fail(d::EFAULT_);
       if (tag) {
-        uint64_t in_w[5] = {};
-        if (copy_in(in_w, data, sizeof in_w)) {
-          static std::atomic<uint32_t> n_log{0};
-          log_fp_fsctl(tag, req, n, fd, st, in_w, 5, 8, n_log, S_ISDIR(st.st_mode) ? 0 : d::ENOTDIR_);
-        }
+        static std::atomic<uint32_t> n_log{0};
+        log_fp_fsctl(tag, req, n, fd, st, in_w, 5, 8, n_log, S_ISDIR(st.st_mode) ? 0 : d::ENOTDIR_);
       }
       if (!S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
       struct DirStats {
+        uint64_t flags;
         uint64_t num_children;
         uint64_t total_size;
         uint64_t chained_key;
         uint64_t gen_count;
-        uint64_t reserved;
       } ds{};
+      static_assert(sizeof(DirStats) == 40);
+      ds.flags = in_w[0];
+      ds.chained_key = static_cast<uint64_t>(st.st_ino);
+      uint64_t newest_ct = static_cast<uint64_t>(st.st_ctim.tv_sec) * 1000000000ull +
+                           static_cast<uint64_t>(st.st_ctim.tv_nsec);
       char proc[32];
       const char* dir_path = hp;
       if (fd >= 0) {
@@ -4550,16 +4644,34 @@ Sys fsctl_call(int n, const uint64_t* a) {
       }
       if (DIR* dd = dir_path[0] ? opendir(dir_path) : nullptr) {
         int dfd = dirfd(dd);
+        char child[path::kMax];
         while (dirent* e = readdir(dd)) {
           if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
           ++ds.num_children;
           struct stat est{};
-          if (fstatat(dfd, e->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(est.st_mode))
-            ds.total_size += static_cast<uint64_t>(est.st_size);
+          if (fstatat(dfd, e->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0) {
+            uint64_t ect = static_cast<uint64_t>(est.st_ctim.tv_sec) * 1000000000ull +
+                           static_cast<uint64_t>(est.st_ctim.tv_nsec);
+            if (ect > newest_ct) newest_ct = ect;
+            if (S_ISREG(est.st_mode)) {
+              int64_t lsz = est.st_size;
+              if (lsz == 0) {
+                int cn = snprintf(child, sizeof child, "%s/%s", dir_path, e->d_name);
+                if (cn > 0 && static_cast<size_t>(cn) < sizeof child) {
+                  uint32_t efl = 0;
+                  if (d::read_guest_flags(child, -1, false, &efl, nullptr) == 0 &&
+                      (efl & d::UF_COMPRESSED_)) {
+                    d::apply_dataless_stat(child, -1, false, true, &efl, &lsz);
+                  }
+                }
+              }
+              ds.total_size += static_cast<uint64_t>(lsz);
+            }
+          }
         }
         closedir(dd);
       }
-      ds.gen_count = 1;
+      ds.gen_count = newest_ct ? newest_ct : 1ull;
       memcpy(gp<uint8_t>(data), &ds, sizeof ds);
       return Sys::ok();
     }
@@ -4568,17 +4680,16 @@ Sys fsctl_call(int n, const uint64_t* a) {
       uint64_t w = 0;
       if (!copy_in(&w, data, sizeof w)) return Sys::fail(d::EFAULT_);
       const bool ro = fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp);
-      // iOS 26 fileproviderd calls 0x80084a02 with w=0 on newly staged regular-file
-      // placeholders in wharf/wharf/propagate/ right after FSIOC_CAS_BSDFLAGS; returning
-      // ENOTDIR here (introduced in 06c52e81) matched an HFS+ shim, not what real APFS
-      // lets fileproviderd proceed with, and left placeholders abandoned in wharf/.
+      // Real APFS returns EINVAL (never ENOTDIR) on non-directories; iOS 26 fileproviderd
+      // calls 0x80084a02 with w=0 on newly staged regular-file placeholders in wharf/ so
+      // allow w==0 and return EINVAL only for w!=0 on non-directories.
       const bool not_dir_err = !S_ISDIR(st.st_mode) && w != 0;
       if (tag) {
-        int err = not_dir_err ? d::ENOTDIR_ : (ro ? d::EROFS_ : 0);
+        int err = not_dir_err ? d::EINVAL_ : (ro ? d::EROFS_ : 0);
         static std::atomic<uint32_t> n_log{0};
         log_fp_fsctl(tag, req, n, fd, st, &w, 1, 8, n_log, err);
       }
-      if (not_dir_err) return Sys::fail(d::ENOTDIR_);
+      if (not_dir_err) return Sys::fail(d::EINVAL_);
       if (ro) return Sys::fail(d::EROFS_);
       return Sys::ok();
     }
@@ -4616,12 +4727,18 @@ Sys fsctl_call(int n, const uint64_t* a) {
       int err = ro ? d::EROFS_ : 0;
       if (req == 0xc0084a44u && !ro && S_ISREG(st.st_mode)) {
         AttrHold hold(st);
-        const uint64_t pf = w[0];
-        // Always persist the 8-byte value (including 0) so explicit non-purgeable marks
-        // stay distinct from legacy unmarked files (ENODATA fallback for fpd).
-        int pr = fd >= 0 ? fs_fd_setxattr(fd, kPurgeableXattr, &pf, sizeof pf, 0)
-                         : (follow ? setxattr(hp, kPurgeableXattr, &pf, sizeof pf, 0)
-                                   : lsetxattr(hp, kPurgeableXattr, &pf, sizeof pf, 0));
+        uint64_t prev_sr = 0;
+        (void)read_purgeable_xattr(hp, fd, follow, nullptr, &prev_sr, nullptr);
+        uint64_t sr = prev_sr;
+        if (sr == 0 && (w[0] & 0xffffull) != 0 && gpth_resolved[0] != '\0') {
+          sr = find_sync_root_inode(gpth_resolved, false);
+        }
+        // Always persist the 16-byte {mark, syncroot} record (including mark == 0) so
+        // explicit non-purgeable marks stay distinct from legacy unmarked files (ENODATA).
+        PurgeableRecord rec{w[0], (w[0] & 0xffffull) ? sr : 0ull};
+        int pr = fd >= 0 ? fs_fd_setxattr(fd, d::kPurgeableAttr, &rec, sizeof rec, 0)
+                         : (follow ? setxattr(hp, d::kPurgeableAttr, &rec, sizeof rec, 0)
+                                   : lsetxattr(hp, d::kPurgeableAttr, &rec, sizeof rec, 0));
         if (pr != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) err = d::err(errno);
       }
       if (have_in && (tag || req == 0xc0084a44u)) {
@@ -4640,51 +4757,87 @@ Sys fsctl_call(int n, const uint64_t* a) {
       // Leave _IOWR buffer untouched for unimplemented variants.
       return Sys::ok();
     }
+    case 0x40104a7bu: {  // APFSIOC_GET_PRISTINE (_IOR('J', 123, 16))
+      if (int e = check_buf(16)) return Sys::fail(e);
+      if (tag) {
+        static std::atomic<uint32_t> n_log{0};
+        log_fp_fsctl(tag, req, n, fd, st, nullptr, 0, 8, n_log, d::ENOTSUP_);
+      }
+      return Sys::fail(d::ENOTSUP_);
+    }
     case 0x40084a47u:    // APFSIOC_GET_PURGEABLE_FILE_FLAGS (_IOR('J', 71, 8))
-    case 0x40104a7bu:    // APFSIOC_GET_PURGEABLE_FILE_FLAGS_EXT (_IOR('J', 123, 16))
-    case 0x40304a6du: {  // APFSIOC_GET_PURGEABLE_STATS (_IOR('J', 109, 48))
+    case 0x40304a6du: {  // APFSIOC_GET_PURGEABLE_INFO (_IOR('J', 109, 48))
       if (int e = check_buf(len)) return Sys::fail(e);
-      uint64_t pf = 0;
-      if ((req == 0x40084a47u || req == 0x40104a7bu) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+      uint64_t mark = 0, sr = 0, pf = 0;
+      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
         bool absent = false;
-        if (!read_purgeable_xattr(hp, fd, follow, &pf, &absent) && absent &&
-            req == 0x40084a47u && S_ISREG(st.st_mode) && st.st_size > 0 &&
-            tag && !strcmp(tag, "fpd") &&
-            gpth_resolved[0] != '\0' &&
-            std::string_view(gpth_resolved).starts_with("/private/var/")) {
+        if (read_purgeable_xattr(hp, fd, follow, &mark, &sr, &absent)) {
+          if (sr == 0 && (mark & 0xffffull) != 0 && gpth_resolved[0] != '\0') {
+            sr = find_sync_root_inode(gpth_resolved, false);
+          }
+          pf = format_purgeable_flags(mark, sr);
+        } else if (absent && S_ISREG(st.st_mode) && st.st_size > 0 &&
+                   tag && !strcmp(tag, "fpd") &&
+                   gpth_resolved[0] != '\0' &&
+                   std::string_view(gpth_resolved).starts_with("/private/var/")) {
           uint32_t gflags = 0;
           d::read_guest_flags(fd >= 0 ? nullptr : hp, fd, follow, &gflags, nullptr);
           d::apply_dataless_stat(fd >= 0 ? nullptr : hp, fd, follow, true, &gflags);
-          if (!(gflags & d::SF_DATALESS_) && find_sync_root_inode(gpth_resolved, false) != 0) {
-            // Fallback for previously-downloaded files without user.idroid.purgeable so
-            // they do not regress to -2008 (NonEvictable).
-            pf = 0x10905ull;
+          if (!(gflags & d::SF_DATALESS_)) {
+            sr = find_sync_root_inode(gpth_resolved, false);
+            if (sr != 0) {
+              // Fallback for previously-downloaded files without user.idroid.purgeable so
+              // they do not regress to -2008 (NonEvictable).
+              mark = 0x0905ull;
+              pf = format_purgeable_flags(mark, sr);
+            }
           }
         }
       }
       memset(gp<uint8_t>(data), 0, len);
-      if ((req == 0x40084a47u || req == 0x40104a7bu) && pf != 0) {
-        memcpy(gp<uint8_t>(data), &pf, sizeof pf);
+      if (req == 0x40084a47u) {
+        if (pf != 0) memcpy(gp<uint8_t>(data), &pf, sizeof pf);
+      } else if (pf != 0) {
+        struct PurgeableInfo {
+          uint64_t flags;
+          uint64_t reserved;
+          uint64_t atime_ns;
+          uint64_t gencount;
+          uint64_t syncroot;
+          uint64_t size;
+        } info{};
+        static_assert(sizeof(PurgeableInfo) == 48);
+        info.flags = pf;
+        info.reserved = 0;
+        info.atime_ns = static_cast<uint64_t>(st.st_atim.tv_sec) * 1000000000ull +
+                        static_cast<uint64_t>(st.st_atim.tv_nsec);
+        info.gencount = mark >> 32;
+        info.syncroot = sr;
+        info.size = static_cast<uint64_t>(st.st_blocks) * 512ull;
+        memcpy(gp<uint8_t>(data), &info, sizeof info);
       }
       if (tag) {
         if (req == 0x40084a47u) {
           static std::atomic<uint32_t> n_log{0};
           log_fp_fsctl(tag, req, n, fd, st, &pf, 1, 16, n_log);
-        } else if (req == 0x40104a7bu) {
-          static std::atomic<uint32_t> n_log{0};
-          log_fp_fsctl(tag, req, n, fd, st, &pf, 1, 8, n_log);
         } else {
+          uint64_t log_w[2] = {pf, sr};
           static std::atomic<uint32_t> n_log{0};
-          log_fp_fsctl(tag, req, n, fd, st, nullptr, 0, 8, n_log);
+          log_fp_fsctl(tag, req, n, fd, st, log_w, 2, 8, n_log);
         }
       }
       return Sys::ok();
     }
-    case 0xc0204a5fu: {  // APFS dataless eviction finalize (_IOWR('J', 95, 32))
+    case 0xc0204a5fu: {  // APFSIOC_PURGE_SINGLE_FILE (_IOWR('J', 95, 32))
       if (int e = check_buf(len)) return Sys::fail(e);
       uint64_t w[6] = {};
       const bool have_in = tag && copy_in(w, data, len < sizeof w ? len : sizeof w);
-      Sys r = finalize_dataless_cmpfs_evict(hp, fd, st, follow, tag);
+      uint64_t bytes_freed = 0;
+      Sys r = finalize_dataless_cmpfs_evict(hp, fd, st, follow, tag, &bytes_freed);
+      if (r.err == 0) {
+        // Preserve +0x00..+0x17 and report bytes freed at +0x18 (((uint64_t*)data)[3]).
+        memcpy(gp<uint8_t>(data) + 24, &bytes_freed, sizeof bytes_freed);
+      }
       if (have_in) {
         static std::atomic<uint32_t> n_log{0};
         log_fp_fsctl(tag, req, n, fd, st, w, ((len < sizeof w ? len : sizeof w) + 7) / 8, 8, n_log, r.err);
@@ -4715,7 +4868,9 @@ Sys fsctl_call(int n, const uint64_t* a) {
           }
         }
       }
-      // Leave _IOW/_IOWR buffer untouched until struct layout is confirmed.
+      if (req == 0xc0084a5eu || req == 0xc0e84a70u) {
+        memset(gp<uint8_t>(data), 0, len);
+      }
       return Sys::ok();
     }
     case kCasBsdFlags: {  // FSIOC_CAS_BSDFLAGS

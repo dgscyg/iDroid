@@ -1422,6 +1422,232 @@ ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
 Lock fd_slots[256];
 Lock& fd_slot(int fd) { return fd_slots[static_cast<unsigned>(fd) % std::size(fd_slots)]; }
 
+[[gnu::noinline]] Sys do_fcntl_movedataextents(int src_fd, int dst_fd) {
+  auto log_fpd = [&](const struct stat& s_st, const struct stat& d_st, int err) {
+    if (!std::string_view(g_exe_path).ends_with("/fileproviderd")) return;
+    static std::atomic<uint32_t> n_mde{0};
+    if (n_mde.load(std::memory_order_relaxed) < 16u &&
+        n_mde.fetch_add(1, std::memory_order_relaxed) < 16u) {
+      logf("ikernel: fpd fcntl F_MOVEDATAEXTENTS src_fd=%d ino=%llu sz=%lld -> dst_fd=%d ino=%llu dsz=%lld err=%d",
+           src_fd, static_cast<unsigned long long>(s_st.st_ino),
+           static_cast<long long>(s_st.st_size), dst_fd,
+           static_cast<unsigned long long>(d_st.st_ino),
+           static_cast<long long>(d_st.st_size), err);
+    }
+  };
+  struct stat src_st{}, dst_st{};
+  auto fail = [&](int err) {
+    log_fpd(src_st, dst_st, err);
+    return Sys::fail(err);
+  };
+  if (dst_fd < 0) return fail(d::EBADF_);
+  const int src_fl = fcntl(src_fd, F_GETFL);
+  const int dst_fl = fcntl(dst_fd, F_GETFL);
+  if (src_fl < 0 || dst_fl < 0) return fail(d::EBADF_);
+  if (fstat(src_fd, &src_st) != 0 || fstat(dst_fd, &dst_st) != 0) return fail(d::EBADF_);
+  if (S_ISSOCK(src_st.st_mode) || S_ISSOCK(dst_st.st_mode) ||
+      (S_ISFIFO(src_st.st_mode) && anonymous_pipe(src_fd)) ||
+      (S_ISFIFO(dst_st.st_mode) && anonymous_pipe(dst_fd)))
+    return fail(d::EBADF_);
+  if (!S_ISREG(src_st.st_mode) || !S_ISREG(dst_st.st_mode)) return fail(d::EINVAL_);
+  if (src_st.st_dev != dst_st.st_dev) return fail(d::EXDEV_);
+  if (src_st.st_ino == dst_st.st_ino) return fail(d::EINVAL_);
+  if ((src_fl & O_PATH) || (dst_fl & O_PATH) ||
+      (src_fl & O_ACCMODE) == O_RDONLY || (dst_fl & O_ACCMODE) == O_RDONLY)
+    return fail(d::EBADF_);
+  // Linux pwrite() ignores the offset on O_APPEND descriptors.
+  if (dst_fl & O_APPEND) return fail(d::EINVAL_);
+  if (d::is_read_only_fd(src_fd) || d::is_read_only_fd(dst_fd)) return fail(d::EROFS_);
+  if (is_log_file(src_fd) || is_log_file(dst_fd)) return fail(d::EPERM_);
+
+  // Check logical sizes via apply_dataless_stat: refuse moving from an unmaterialized
+  // dataless source, and reject any non-empty destination (physical or dataless logical).
+  uint32_t src_gflags = 0, dst_gflags = 0;
+  int64_t src_logical = src_st.st_size, dst_logical = dst_st.st_size;
+  (void)d::read_guest_flags(nullptr, src_fd, true, &src_gflags, nullptr);
+  if (src_gflags & d::UF_COMPRESSED_) {
+    d::apply_dataless_stat(nullptr, src_fd, true, true, &src_gflags, &src_logical);
+    if ((src_gflags & d::SF_DATALESS_) && src_logical > 0) return fail(d::EINVAL_);
+  }
+  (void)d::read_guest_flags(nullptr, dst_fd, true, &dst_gflags, nullptr);
+  const uint32_t dst_raw_flags = dst_gflags;
+  if (dst_gflags & d::UF_COMPRESSED_) {
+    d::apply_dataless_stat(nullptr, dst_fd, true, true, &dst_gflags, &dst_logical);
+  }
+  if (dst_st.st_size != 0 || dst_logical != 0) return fail(d::EFBIG_);
+
+  // Snapshot any prior dst dataless metadata (e.g. a 0-byte dataless placeholder) so
+  // rollback on src truncation failure restores dst intact.
+  uint8_t dst_old_xbuf[d::kDecmpfsMaxSize];
+  ssize_t dst_old_xlen = -1;
+  if (dst_raw_flags & d::UF_COMPRESSED_) {
+    dst_old_xlen = fgetxattr(dst_fd, d::kDecmpfsAttr, dst_old_xbuf, sizeof dst_old_xbuf);
+  }
+
+  if (src_st.st_size > 0) {
+    int read_fd = src_fd;
+    int tmp_rd = -1;
+    if ((src_fl & O_ACCMODE) == O_WRONLY) {
+      char proc[32];
+      path::format_proc_self_fd(proc, sizeof proc, src_fd);
+      tmp_rd = open(proc, O_RDONLY | O_CLOEXEC);
+      if (tmp_rd < 0) return fail(d::err(errno));
+      read_fd = tmp_rd;
+    }
+    uint8_t buf[16384];
+    off_t off = 0;
+    int copy_err = 0;
+    while (off < src_st.st_size) {
+      size_t want = static_cast<size_t>(std::min<off_t>(src_st.st_size - off, sizeof buf));
+      ssize_t nr;
+      do { nr = pread(read_fd, buf, want, off); } while (nr < 0 && errno == EINTR);
+      if (nr < 0) { copy_err = d::err(errno); break; }
+      if (nr == 0) { copy_err = d::EIO_; break; }  // src shrank mid-copy; never truncate src after short copy
+      ssize_t written = 0;
+      while (written < nr) {
+        ssize_t nw;
+        do {
+          nw = pwrite(dst_fd, buf + written, static_cast<size_t>(nr - written), off + written);
+        } while (nw < 0 && errno == EINTR);
+        if (nw < 0) { copy_err = d::err(errno); break; }
+        if (nw == 0) { copy_err = d::EIO_; break; }
+        written += nw;
+      }
+      if (copy_err) break;
+      off += nr;
+    }
+    if (tmp_rd >= 0) close(tmp_rd);
+    if (copy_err) {
+      while (ftruncate(dst_fd, 0) < 0 && errno == EINTR) {}
+      return fail(copy_err);
+    }
+  }
+
+  d::clear_dataless_on_truncate(nullptr, dst_fd, true);
+  if (src_st.st_size > 0) {
+    int tr;
+    do { tr = ftruncate(src_fd, 0); } while (tr < 0 && errno == EINTR);
+    if (tr != 0) {
+      int h_err = errno;
+      while (ftruncate(dst_fd, 0) < 0 && errno == EINTR) {}
+      if (dst_raw_flags & d::UF_COMPRESSED_) {
+        if (dst_old_xlen >= static_cast<ssize_t>(d::kDecmpfsHdrSize)) {
+          (void)fsetxattr(dst_fd, d::kDecmpfsAttr, dst_old_xbuf, static_cast<size_t>(dst_old_xlen), 0);
+        }
+        (void)d::set_guest_flags(nullptr, dst_fd, dst_raw_flags, true);
+      }
+      return fail(d::err(h_err));
+    }
+  }
+  log_fpd(src_st, dst_st, 0);
+  return Sys::ok();
+}
+
+[[gnu::noinline]] Sys do_fcntl_transferextents(int src_fd, int dst_fd) {
+  auto log_fpd = [&](const struct stat& s_st, const struct stat& d_st, int err) {
+    if (!std::string_view(g_exe_path).ends_with("/fileproviderd")) return;
+    static std::atomic<uint32_t> n_te{0};
+    if (n_te.load(std::memory_order_relaxed) < 16u &&
+        n_te.fetch_add(1, std::memory_order_relaxed) < 16u) {
+      logf("ikernel: fpd fcntl F_TRANSFEREXTENTS src_fd=%d ino=%llu sz=%lld -> dst_fd=%d ino=%llu dsz=%lld err=%d",
+           src_fd, static_cast<unsigned long long>(s_st.st_ino),
+           static_cast<long long>(s_st.st_size), dst_fd,
+           static_cast<unsigned long long>(d_st.st_ino),
+           static_cast<long long>(d_st.st_size), err);
+    }
+  };
+  struct stat src_st{}, dst_st{};
+  auto fail = [&](int err) {
+    log_fpd(src_st, dst_st, err);
+    return Sys::fail(err);
+  };
+  if (dst_fd < 0) return fail(d::EINVAL_);
+  const int src_fl = fcntl(src_fd, F_GETFL);
+  const int dst_fl = fcntl(dst_fd, F_GETFL);
+  if (src_fl < 0 || dst_fl < 0) return fail(d::EBADF_);
+  if (fstat(src_fd, &src_st) != 0 || fstat(dst_fd, &dst_st) != 0) return fail(d::EBADF_);
+  if (S_ISSOCK(src_st.st_mode) || S_ISSOCK(dst_st.st_mode) ||
+      (S_ISFIFO(src_st.st_mode) && anonymous_pipe(src_fd)) ||
+      (S_ISFIFO(dst_st.st_mode) && anonymous_pipe(dst_fd)))
+    return fail(d::EBADF_);
+  if (src_st.st_dev == dst_st.st_dev && src_st.st_ino == dst_st.st_ino) return fail(d::EINVAL_);
+  if (src_st.st_dev != dst_st.st_dev) return fail(d::EXDEV_);
+  if (!S_ISREG(src_st.st_mode) || !S_ISREG(dst_st.st_mode)) return fail(d::EINVAL_);
+  if ((src_fl & O_PATH) || (dst_fl & O_PATH) ||
+      (src_fl & O_ACCMODE) == O_RDONLY || (dst_fl & O_ACCMODE) == O_RDONLY)
+    return fail(d::EBADF_);
+  if (d::is_read_only_fd(src_fd) || d::is_read_only_fd(dst_fd)) return fail(d::EROFS_);
+  log_fpd(src_st, dst_st, 0);
+  return Sys::ok();
+}
+
+[[gnu::noinline]] Sys do_fcntl_makecompressed(int fd, uint32_t gencount) {
+  auto log_fpd = [&](const struct stat& st, uint32_t cur_gen, int err) {
+    if (!std::string_view(g_exe_path).ends_with("/fileproviderd")) return;
+    static std::atomic<uint32_t> n_mc{0};
+    if (n_mc.load(std::memory_order_relaxed) < 16u &&
+        n_mc.fetch_add(1, std::memory_order_relaxed) < 16u) {
+      logf("ikernel: fpd fcntl F_MAKECOMPRESSED fd=%d ino=%llu sz=%lld req_gen=%u cur_gen=%u err=%d",
+           fd, static_cast<unsigned long long>(st.st_ino),
+           static_cast<long long>(st.st_size), gencount, cur_gen, err);
+    }
+  };
+  struct stat st{};
+  uint32_t cur_gen = 0;
+  auto fail = [&](int err) {
+    log_fpd(st, cur_gen, err);
+    return Sys::fail(err);
+  };
+  Hold guard(fd_slot(fd));
+  const int fl = fcntl(fd, F_GETFL);
+  if (fl < 0 || (fl & O_PATH) || (fl & O_ACCMODE) == O_RDONLY) return fail(d::EBADF_);
+  if (fstat(fd, &st) != 0) return fail(d::EBADF_);
+  if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd)) || !S_ISREG(st.st_mode))
+    return fail(d::EBADF_);
+  if (d::is_read_only_fd(fd)) return fail(d::EROFS_);
+  if (is_log_file(fd)) return fail(d::EPERM_);
+
+  uint32_t cur = 0;
+  if (int e = d::read_guest_flags(nullptr, fd, true, &cur, nullptr)) return fail(e);
+  if (cur & (d::UF_IMMUTABLE_ | d::UF_COMPRESSED_)) return fail(d::EINVAL_);
+
+  // O_PATH was rejected above so fgetxattr operates directly on the open regular-file fd.
+  // Only accept dataless regular-file decmpfs headers (0x80000001): ikernel has no zlib/lzvn
+  // decompressor, so truncating a non-dataless compressed file would permanently destroy data.
+  uint8_t xbuf[d::kDecmpfsMaxSize];
+  ssize_t xl = fgetxattr(fd, d::kDecmpfsAttr, xbuf, sizeof xbuf);
+  if (xl < static_cast<ssize_t>(d::kDecmpfsHdrSize)) return fail(d::EINVAL_);
+  uint32_t cmp_type = 0;
+  memcpy(&cmp_type, xbuf + 4, 4);
+  if (d::validate_dataless_cmpfs_hdr(xbuf, static_cast<size_t>(xl)) != 0 ||
+      cmp_type != d::kDecmpfsDatalessType)
+    return fail(d::EINVAL_);
+
+  int64_t logical_size = st.st_size;
+  uint32_t eff_flags = cur;
+  d::apply_dataless_stat(nullptr, fd, true, true, &eff_flags, &logical_size);
+  cur_gen = d::write_gen_count(st.st_mtim.tv_sec, st.st_mtim.tv_nsec, logical_size);
+  if (cur_gen != gencount) return fail(d::ESTALE_);
+
+  if (int e = d::set_guest_flags(nullptr, fd, cur | d::UF_COMPRESSED_, true)) return fail(e);
+  if (st.st_size > 0) {
+    int tr;
+    do { tr = ftruncate(fd, 0); } while (tr < 0 && errno == EINTR);
+    if (tr != 0) {
+      int h_err = errno;
+      // cur lacks UF_COMPRESSED_; set_guest_flags also removes kDecmpfsAttr so rollback never
+      // leaves a dangling decmpfs xattr without UF_COMPRESSED_.
+      (void)d::set_guest_flags(nullptr, fd, cur, true);
+      return fail(d::err(h_err));
+    }
+    const timespec times[2] = {st.st_atim, st.st_mtim};
+    (void)futimens(fd, times);
+  }
+  (void)fremovexattr(fd, d::kPurgeableAttr);
+  log_fpd(st, cur_gen, 0);
+  return Sys::ok();
+}
+
 Sys do_fcntl(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
   int cmd = static_cast<int>(a[1]);
@@ -1571,17 +1797,7 @@ Sys do_fcntl(const uint64_t* a) {
       return Sys::ok();
     case 96:   // F_GETCONFINED
       return Sys::ok(0);
-    case 40: { // F_FLUSH_DATA
-      struct stat st;
-      if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
-      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd)))
-        return Sys::fail(d::EBADF_);
-      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
-        if (fdatasync(fd) != 0 && errno != EINVAL && errno != EROFS && errno != EBADF)
-          return Sys::fail(d::err(errno));
-      }
-      return Sys::ok();
-    }
+    case 40:   // F_FLUSH_DATA: validated no-op matching B_fsync/F_FULLFSYNC/F_BARRIERFSYNC
     case 41:   // F_CHKCLEAN
     case 76: { // F_SINGLE_WRITER
       struct stat st;
@@ -1590,6 +1806,12 @@ Sys do_fcntl(const uint64_t* a) {
         return Sys::fail(d::EBADF_);
       return Sys::ok();
     }
+    case 69:   // F_MOVEDATAEXTENTS (Darwin sys/fcntl_private.h)
+      return do_fcntl_movedataextents(fd, static_cast<int>(static_cast<int32_t>(arg)));
+    case 80:   // F_MAKECOMPRESSED (Darwin sys/fcntl_private.h)
+      return do_fcntl_makecompressed(fd, static_cast<uint32_t>(arg));
+    case 110:  // F_TRANSFEREXTENTS (Darwin sys/fcntl.h)
+      return do_fcntl_transferextents(fd, static_cast<int>(static_cast<int32_t>(arg)));
     case 63: { // F_GETPROTECTIONCLASS
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
@@ -1627,6 +1849,14 @@ Sys do_fcntl(const uint64_t* a) {
     case 54:   // reads the disk meanwhile). Nothing writes to a disk's image, so nothing waits.
       return Sys::ok();
     default:
+      if (std::string_view(g_exe_path).ends_with("/fileproviderd")) {
+        static std::atomic<uint32_t> n_fpd_fc{0};
+        if (n_fpd_fc.load(std::memory_order_relaxed) < 16u &&
+            n_fpd_fc.fetch_add(1, std::memory_order_relaxed) < 16u) {
+          logf("ikernel: fpd fcntl default cmd=%d fd=%d arg=%#llx",
+               cmd, fd, static_cast<unsigned long long>(arg));
+        }
+      }
       ILOG(kMissing, "fcntl cmd %d", cmd);
       return Sys::fail(d::EINVAL_);
   }
@@ -4522,6 +4752,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           kLogFd,
       };
       if (bsd_aio::call(n, a, &r, kAioOps)) return r;
+      if (std::string_view(g_exe_path).ends_with("/fileproviderd")) {
+        static std::atomic<uint32_t> n_fpd_enosys{0};
+        if (n_fpd_enosys.load(std::memory_order_relaxed) < 16u &&
+            n_fpd_enosys.fetch_add(1, std::memory_order_relaxed) < 16u) {
+          logf("ikernel: fpd bsd ENOSYS n=%d (%s)", n, bsd_name(n));
+        }
+      }
       ILOG(kMissing, "bsd %s (%d)", bsd_name(n), n);
       return Sys::fail(d::ENOSYS_);
     }

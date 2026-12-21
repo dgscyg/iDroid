@@ -1787,7 +1787,7 @@ bool is_protected_daemon(const char* path) {
       "fileproviderd",        "bird",                "appstored",            "installd",
       "cloudphotod",          "ckdiscretionaryd",    "ProtectedCloudKeySyncing", "accountsd",
       "appleaccountd",        "cdpd",                "iCloudDriveFileProvider",
-      "nsurlsessiond",        "identityservicesd",
+      "LocalStorageFileProvider", "nsurlsessiond",   "identityservicesd",
       "com.apple.CloudDocs.iCloudDriveFileProvider",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
@@ -1846,13 +1846,14 @@ ShedLevels shed_levels(long total_kb) {
 
 int shed_tier(const char* path, long pct, const ShedLevels& levels) {
   if (!path) return -1;
+  if (is_protected_daemon(path)) return -1;
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
     if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }
-  if (pct < levels.severe_pct && !is_protected_daemon(path) && gp.find(".app/") == std::string_view::npos &&
+  if (pct < levels.severe_pct && gp.find(".app/") == std::string_view::npos &&
       (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
     return 1;  // a non-core system daemon binary, never an app or protected daemon
   return -1;
