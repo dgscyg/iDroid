@@ -10,7 +10,7 @@
 //! drops the signer so the next request rebuilds it — the reference `signer.go`
 //! `get`/`drop` behaviour.
 
-use crate::signer::{Config, Signer};
+use crate::signer::Signer;
 use anyhow::Context;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,6 +27,7 @@ struct SignerState {
     warming: bool,
 }
 
+#[derive(Debug)]
 enum SignError {
     Warming,
     Unavailable(anyhow::Error),
@@ -60,16 +61,14 @@ impl Drop for WarmingGuard<'_> {
 }
 
 pub struct Service {
-    config: Config,
     home_override: Option<std::path::PathBuf>,
     state: Mutex<SignerState>,
     ready: Condvar,
 }
 
 impl Service {
-    pub fn new(config: Config, home_override: Option<std::path::PathBuf>) -> Service {
+    pub fn new(home_override: Option<std::path::PathBuf>) -> Service {
         Service {
-            config,
             home_override,
             state: Mutex::new(SignerState { signer: None, warming: false }),
             ready: Condvar::new(),
@@ -81,8 +80,8 @@ impl Service {
     }
 
     /// Ensure the signer is built without holding the state mutex across the
-    /// slow Unicorn/network SAP setup handshake. Concurrent callers coalesce
-    /// onto `ready` instead of spawning duplicate Unicorn instances or stalling
+    /// slow shell load. Concurrent callers coalesce
+    /// onto `ready` instead of spawning duplicate signers or stalling
     /// `/healthz`.
     fn ensure_signer_warm(&self, wait_timeout: Duration) -> Result<(), SignError> {
         {
@@ -111,7 +110,7 @@ impl Service {
         }
 
         let mut warm_guard = WarmingGuard::new(self);
-        let built = Signer::new(&self.config, self.home_override.clone());
+        let built = Signer::new(self.home_override.clone());
         let mut guard =
             self.state.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("signer lock poisoned")))?;
         guard.warming = false;
@@ -210,6 +209,10 @@ impl Service {
     pub fn serve(self) -> crate::Result<()> {
         let listener = TcpListener::bind(LISTEN_ADDR).context("bind 127.0.0.1:8099")?;
         log(&format!("sapd: listening on {LISTEN_ADDR}"));
+        log(&format!(
+            "sapd: engine pure (closed-form chain; shell {})",
+            crate::signer::state_shell_path(self.home_override.as_deref()).display()
+        ));
         let service = Arc::new(self);
         Self::warm(Arc::clone(&service));
         for stream in listener.incoming() {
@@ -392,8 +395,7 @@ mod tests {
 
     #[test]
     fn warming_waiters_time_out_and_wake_without_blocking_readiness() {
-        let invalid = Config { version: 210, ..Config::oneios() };
-        let svc = Arc::new(Service::new(invalid, None));
+        let svc = Arc::new(Service::new(None));
         assert!(!svc.is_ready());
         {
             let mut g = svc.state.lock().unwrap();
@@ -420,8 +422,7 @@ mod tests {
 
     #[test]
     fn sign_fails_fast_with_warming_when_signer_is_none() {
-        let invalid = Config { version: 210, ..Config::oneios() };
-        let svc = Service::new(invalid, None);
+        let svc = Service::new(None);
         {
             let mut g = svc.state.lock().unwrap();
             g.warming = true;
@@ -431,5 +432,15 @@ mod tests {
         let wait_res = svc.ensure_signer_warm(Duration::from_millis(20));
         assert!(matches!(wait_res, Err(SignError::Warming)));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_built_signer_answers_from_the_compiled_shell() {
+        let _env = crate::signer::tests::env_lock();
+        let svc = Service::new(None);
+        svc.ensure_signer_warm(Duration::from_secs(5)).expect("signer builds without a network");
+        assert!(svc.is_ready());
+        let sig = svc.sign(b"A").ok().expect("sign succeeds");
+        assert_eq!(sig.len(), crate::pure::SIG_LEN);
     }
 }
